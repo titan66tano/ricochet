@@ -22,6 +22,36 @@ const startedAt = Date.now();
 const stats = { joins: 0, deaths: 0, leaves: 0, peakOnline: 0 };
 const log = []; let logSeq = 0;                  // last 5000 events, each with a rising number n
 function logEv(type, data) { log.push(Object.assign({ n: ++logSeq, t: Date.now(), type }, data)); if (log.length > 5000) log.shift(); }
+
+// ---------- save stats to a private GitHub data repo (so they survive restarts and you never have to run anything) ----------
+const GH_TOKEN = process.env.GH_TOKEN || '', GH_REPO = process.env.GH_REPO || '';   // GH_REPO looks like  yourname/ricochet-data
+const GH_API = process.env.GH_API || 'https://api.github.com';
+const GH_EVERY_MS = (Number(process.env.GH_EVERY_MIN) || 10) * 60000;
+let flushedSeq = 0, lastSnap = 0, inflight = null;
+function ghFlush() { if (!inflight) inflight = doFlush().finally(() => { inflight = null; }); return inflight; }
+async function doFlush() {
+  if (!GH_TOKEN || !GH_REPO || typeof fetch !== 'function') return;
+  const now = Date.now(), fresh = log.filter(e => e.n > flushedSeq);
+  if (!fresh.length && now - lastSnap < 3600000) return;       // nothing new: only write a snapshot once an hour
+  const lines = fresh.map(e => JSON.stringify(e));
+  lines.push(JSON.stringify({ type: 'snap', t: now, startedAt, online: rooms.reduce((n, r) => n + humans(r), 0), rooms: rooms.length, ...stats }));
+  const hdr = { Authorization: 'Bearer ' + GH_TOKEN, Accept: 'application/vnd.github+json', 'User-Agent': 'ricochet-stats', 'X-GitHub-Api-Version': '2022-11-28' };
+  try {
+    let file = `data/${new Date(now).toISOString().slice(0, 10)}.jsonl`, sha, old = '';
+    let g = await fetch(`${GH_API}/repos/${GH_REPO}/contents/${file}`, { headers: hdr });
+    if (g.status === 200) {
+      const j = await g.json();
+      if (j.size > 800000 || j.encoding !== 'base64') file = file.replace('.jsonl', `-${now}.jsonl`);   // big day: start a new file
+      else { sha = j.sha; old = Buffer.from(j.content, 'base64').toString('utf8'); }
+    } else if (g.status !== 404) throw new Error('GET ' + g.status);
+    const body = { message: 'stats ' + new Date(now).toISOString(), content: Buffer.from(old + lines.join('\n') + '\n').toString('base64') };
+    if (sha) body.sha = sha;
+    const p = await fetch(`${GH_API}/repos/${GH_REPO}/contents/${file}`, { method: 'PUT', headers: { ...hdr, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!p.ok) throw new Error('PUT ' + p.status);
+    if (fresh.length) flushedSeq = fresh[fresh.length - 1].n;
+    lastSnap = now;
+  } catch (e) { console.log('stats save failed (will retry):', e.message); }   // events stay queued until it works
+}
 let nextId = 1;
 
 const angdiff = (a, b) => Math.atan2(Math.sin(b - a), Math.cos(b - a));
@@ -360,12 +390,17 @@ setInterval(() => {
   }
 }, 25000);
 
-// when the host restarts us, close clients politely so they reconnect right away
-process.on('SIGTERM', () => {
+// when the host restarts us: close clients politely, save any unsaved stats, then exit
+process.on('SIGTERM', async () => {
   for (const c of wss.clients) c.close(1001, 'restart');
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 3000);
+  await Promise.race([(async () => { await inflight; await ghFlush(); })(), new Promise(r => setTimeout(r, 8000))]);
+  process.exit(0);
 });
+
+console.log('stats: saving to GitHub is ' + (GH_TOKEN && GH_REPO ? 'ON (' + GH_REPO + ')' : 'OFF (set GH_TOKEN and GH_REPO to turn it on)'));
+logEv('server_start', {});
+setInterval(ghFlush, GH_EVERY_MS);
+setTimeout(ghFlush, 15000);   // first save shortly after boot, so you can see it work
 
 makeRoom();
 server.listen(PORT, () => console.log(`Ricochet running at http://localhost:${PORT}`));
