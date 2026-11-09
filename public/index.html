@@ -89,11 +89,19 @@ const DELAY = 100; // render slightly in the past so motion is smooth
 function resize() { W = cv.width = innerWidth; H = cv.height = innerHeight; }
 addEventListener('resize', resize); resize();
 
+let lastMsg = 0, retry = 0, reconnectTimer = null;
+function lost() {
+  playing = false; menu.style.display = 'flex'; msg.textContent = 'Disconnected. Reconnecting...';
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(connect, Math.min(5000, 1500 + retry++ * 500));
+}
 function connect() {
   ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
-  ws.onopen = () => { if (msg.textContent.startsWith('Disconnected')) msg.textContent = ''; };
-  ws.onclose = () => { playing = false; menu.style.display = 'flex'; msg.textContent = 'Disconnected. Reconnecting...'; setTimeout(connect, 1500); };
+  const sock = ws;
+  ws.onopen = () => { retry = 0; lastMsg = performance.now(); if (msg.textContent.startsWith('Disconnected')) msg.textContent = ''; };
+  ws.onclose = () => { if (ws === sock) lost(); };
   ws.onmessage = e => {
+    lastMsg = performance.now();
     const m = JSON.parse(e.data);
     if (m.k === 'w') { meId = m.id; arena = { size: m.size, r: m.r, bumpers: m.bumpers, minS: m.minS, hr: m.hr }; snaps = []; off = null; }
     else if (m.k === 's') onSnap(m);
@@ -110,6 +118,11 @@ function connect() {
     }
   };
 }
+setInterval(() => { // connection froze without closing: drop it and reconnect
+  if (playing && ws && ws.readyState === 1 && performance.now() - lastMsg > 6000) {
+    const old = ws; old.onclose = null; try { old.close(); } catch {} lost();
+  }
+}, 2000);
 function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
 
 function play() {

@@ -261,7 +261,6 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
     return fs.createReadStream(path.join(PUB, 'index.html')).pipe(res);
   }
-
   if (url === '/health') {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     return res.end('ok');
@@ -286,6 +285,9 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server, maxPayload: 256 });
 wss.on('connection', ws => {
   if (ws._socket) ws._socket.setNoDelay(true);
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  ws.on('error', () => {}); // without this, an oversized or bad message can crash the whole server
   let room = null, me = null, msgCount = 0, windowStart = Date.now();
 
   function join(raw) {
@@ -324,6 +326,21 @@ wss.on('connection', ws => {
     if (humans(room) === 0 && rooms.length > 1) rooms.splice(rooms.indexOf(room), 1);
     else balanceBots(room);
   });
+});
+
+// heartbeat: drop dead connections so ghost players don't hold slots, and keep the proxy from idling sockets out
+setInterval(() => {
+  for (const c of wss.clients) {
+    if (!c.isAlive) { c.terminate(); continue; }
+    c.isAlive = false; c.ping();
+  }
+}, 25000);
+
+// when the host restarts us, close clients politely so they reconnect right away
+process.on('SIGTERM', () => {
+  for (const c of wss.clients) c.close(1001, 'restart');
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000);
 });
 
 makeRoom();
