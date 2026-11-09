@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Ricochet</title>
+<style>
+  :root { --bg:#000; --ink:#e8e8ec; --dim:#7b7b86; --me:#ff3040; --them:#3a7bff; --bump:#2a2a2e; }
+  html,body { margin:0; height:100%; background:var(--bg); overflow:hidden; color:var(--ink);
+    font-family:"Trebuchet MS","Segoe UI",system-ui,sans-serif; touch-action:none; user-select:none; }
+  canvas { display:block; }
+  #menu { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+    gap:14px; background:rgba(0,0,0,.78); text-align:center; padding:20px; box-sizing:border-box; }
+  #menu h1 { margin:0; font-size:clamp(40px,9vw,76px); letter-spacing:.04em; color:var(--me);
+    text-shadow:0 0 28px rgba(255,48,64,.7); }
+  #msg { color:var(--ink); font-size:22px; line-height:1.6; }
+  #msg:empty { display:none; }
+  #msg b { color:var(--me); }
+  #name { background:#0c0c0e; border:1px solid #2c2c33; color:var(--ink); padding:12px 16px; font-size:18px;
+    border-radius:8px; width:220px; text-align:center; outline:none; }
+  #name:focus { border-color:var(--me); }
+  #play { background:var(--me); color:#fff; border:0; padding:13px 44px; font-size:20px; border-radius:8px; cursor:pointer;
+    box-shadow:0 0 24px rgba(255,48,64,.55); font-weight:bold; }
+  #play:focus-visible { outline:2px solid #fff; outline-offset:3px; }
+  #help { color:var(--dim); font-size:15px; line-height:1.55; max-width:480px; text-align:left; display:flex; flex-direction:column; gap:6px; }
+  #help b { color:var(--ink); }
+  #help .tc { display:none; }
+  #dead { position:fixed; top:16%; left:0; right:0; text-align:center; display:none; pointer-events:none; font-size:20px; text-shadow:0 0 10px #000; }
+  #dead .big { font-size:clamp(28px,6vw,52px); color:var(--me); text-shadow:0 0 24px rgba(255,48,64,.7); margin-bottom:8px; }
+  #snd { position:fixed; left:14px; bottom:14px; z-index:5; background:rgba(255,255,255,.06); color:var(--dim); border:1px solid #26262c; border-radius:6px; padding:6px 10px; font-size:13px; cursor:pointer; }
+  #toast { position:fixed; top:64px; left:0; right:0; text-align:center; color:#ffb347; display:none; pointer-events:none; text-shadow:0 0 8px #000; }
+  #hud { position:fixed; top:12px; right:14px; text-align:right; font-size:21px; line-height:1.5; pointer-events:none;
+    text-shadow:0 0 6px #000; }
+  #hud .me { color:var(--me); font-weight:bold; }
+  #hud .sub { color:var(--dim); font-size:15px; }
+  #timer { position:fixed; bottom:20px; left:50%; transform:translateX(-50%); font-size:28px; pointer-events:none; text-shadow:0 0 8px #000; white-space:nowrap; }
+  #kills { position:fixed; top:12px; left:14px; font-size:21px; line-height:1.5; pointer-events:none; text-shadow:0 0 6px #000; }
+  #kills .me { color:var(--me); font-weight:bold; }
+  #kills .sub { color:var(--dim); font-size:15px; }
+  #touch { position:fixed; bottom:34px; right:24px; display:none; }
+  #touch button { width:90px; height:90px; border-radius:50%; border:1px solid #333; background:rgba(255,255,255,.08); color:#fff; font-size:15px; }
+  @media (pointer:coarse) { #touch { display:flex; } #help .kb { display:none; } #help .tc { display:block; } }
+  @media (prefers-reduced-motion:reduce) { * { transition:none !important; } }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="timer"></div>
+<div id="hud"></div>
+<div id="kills"></div>
+<div id="touch"><button id="tb" aria-label="Brake">BRAKE</button></div>
+<button id="snd">sound on</button>
+<div id="toast"></div>
+<div id="menu">
+  <h1 id="title">RICOCHET</h1>
+  <div id="msg"></div>
+  <input id="name" maxlength="14" placeholder="Your name (or leave blank)" autocomplete="off">
+  <button id="play">Play</button>
+  <div id="help">
+    <div><b>Goal:</b> stay alive as long as you can and shatter other players.</div>
+    <div class="kb">
+        <b>Move:</b> WASD or the arrow keys.<br>
+        <b>Brake:</b> tap Space (each tap slows you down).
+    </div>
+    <div class="tc">
+        <b>Move:</b> drag your finger.<br>
+        <b>Brake:</b> tap the BRAKE button.
+    </div>
+    <div><b>Shatter:</b> when there is a collision, the faster ball destroys the slower one.</div>
+    <div><b>Speed:</b> Bouncing off a grey circle speeds you up. Walls give no speed.</div>
+    <div><b>Danger:</b> The yellow balls kill you instantly. The faster you go, the wider your turns, so brake when you need to.</div>
+  </div>
+</div>
+<script>
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const menu = document.getElementById('menu'), msg = document.getElementById('msg');
+const nameEl = document.getElementById('name'), hud = document.getElementById('hud'), killsEl = document.getElementById('kills');
+const titleEl = document.getElementById('title'), playBtn = document.getElementById('play');
+const esc = t => String(t).replace(/[<>&"]/g, '');
+try { nameEl.value = localStorage.getItem('rname') || ''; } catch {}
+const timerEl = document.getElementById('timer');
+
+let ws, meId = null, arena = { size: 3000, r: 18, bumpers: [], minS: 110 };
+let rings = [], dead = null, deadUntil = 0, hazNow = [];
+let players = new Map(), snaps = [], off = null, parts = [], shake = 0, playing = false, best = 0;
+let camX = 1500, camY = 1500, zoom = 1, W, H, speedNow = 0;
+const DELAY = 100; // render slightly in the past so motion is smooth
+
+function resize() { W = cv.width = innerWidth; H = cv.height = innerHeight; }
+addEventListener('resize', resize); resize();
+
+function connect() {
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.onopen = () => { if (msg.textContent.startsWith('Disconnected')) msg.textContent = ''; };
+  ws.onclose = () => { playing = false; menu.style.display = 'flex'; msg.textContent = 'Disconnected. Reconnecting...'; setTimeout(connect, 1500); };
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.k === 'w') { meId = m.id; arena = { size: m.size, r: m.r, bumpers: m.bumpers, minS: m.minS, hr: m.hr }; snaps = []; off = null; }
+    else if (m.k === 's') onSnap(m);
+    else if (m.k === 'nm') { if (m.bad) toast("That name isn't allowed, so you're " + m.name + '.'); }
+    else if (m.k === 'd') {
+      playing = false; best = Math.max(best, m.t); dead = m; deadUntil = performance.now() + 1900;
+      setTimeout(() => { // after the ball has blown apart, show ONE screen: who got you, your stats, play again
+        dead = null;
+        titleEl.textContent = m.by === 'a hazard' ? 'Hit by a hazard' : 'Shattered by ' + m.by;
+        msg.innerHTML = `<div>Survived <b>${m.t}s</b></div><div><b>${m.kc}</b> kill${m.kc === 1 ? '' : 's'}</div><div>Your best: <b>${best}s</b></div>`;
+        playBtn.textContent = 'Play again';
+        menu.style.display = 'flex'; playBtn.focus();
+      }, 1900);
+    }
+  };
+}
+function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+
+function play() {
+  if (playing || performance.now() < deadUntil) return;
+  initAudio();
+  const n = nameEl.value.trim();
+  try { localStorage.setItem('rname', n); } catch {}
+  nameEl.blur(); document.getElementById('play').blur();
+  send({ k: 'j', name: n }); playing = true; menu.style.display = 'none';
+  lastIn = { x: 99, y: 99 }; sendInput();
+}
+document.getElementById('play').onclick = play;
+
+function onSnap(m) {
+  const now = performance.now(), d = now - m.ts;
+  if (off === null || d < off) off = d; else off += (d - off) * 0.02; // track the fastest arrivals
+  const map = new Map();
+  for (const [id, x, y, a, s, t, bot, name, kills] of m.p) map.set(id, { x, y, s, t, bot, name, kills });
+  snaps.push({ ts: m.ts, m: map, h: m.h }); if (snaps.length > 30) snaps.shift();
+  for (const [type, x, y, id, kid] of (document.hidden ? [] : m.e)) { // no effects while the tab is hidden
+    const mine = id === meId;
+    if (type === 1) {
+      burst(x, y, mine ? '#ff3040' : '#3a7bff', mine ? 110 : 36, mine);
+      if (mine) { shake = Math.min(18, shake + 12); sfx('death'); }
+      else if (kid === meId) { shake = Math.min(14, shake + 6); sfx('kill'); }
+    } else if (mine) {
+      if (type === 0) { shake = Math.min(14, shake + 5); burst(x, y, '#ffffff', 6); sfx('bounce', Math.min(1.7, 0.9 + speedNow / 2500) + (Math.random() - 0.5) * 0.1); }
+      else sfx('wall', 0.95 + Math.random() * 0.1);
+    }
+  }
+}
+function burst(x, y, color, n, big) {
+  if (document.hidden || parts.length > 800) return;
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * 6.283, v = 80 + Math.random() * (big ? 700 : 420), life = (big ? 0.9 : 0.5) + Math.random() * (big ? 1.0 : 0.6);
+    parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life, max: life, color });
+  }
+  if (big) { rings.push({ x, y, r: 10, life: 0.8, color }); rings.push({ x, y, r: -80, life: 0.8, color: '#ffffff' }); }
+}
+
+// ---- sound: drop files in the sounds folder (see sounds/README.txt) ----
+const SFX_VOL = { bounce: 0.7, wall: 0.5, kill: 0.9, death: 1.0 }, MUSIC_VOL = 0.3;
+let actx = null, master = null, sfxGain = null, musicGain = null, bufs = {}, muted = false, musicOn = false;
+const sndBtn = document.getElementById('snd');
+async function loadAll() {
+  let files = [];
+  try { files = await (await fetch('sounds/list')).json(); } catch {}
+  const rank = { wav: 0, mp3: 1, ogg: 2 }, pick = {};
+  for (const f of files) {                       // one file per name, preferring wav, then mp3, then ogg
+    const m = /^(.+)\.(wav|mp3|ogg)$/i.exec(f); if (!m) continue;
+    const base = m[1].toLowerCase(), ext = m[2].toLowerCase();
+    if (!(base in pick) || rank[ext] < rank[pick[base].ext]) pick[base] = { f, ext };
+  }
+  await Promise.all(Object.entries(pick).map(async ([base, { f }]) => {
+    const key = /^bounce\d*$/.test(base) ? 'bounce' : base; // bounce, bounce1, bounce2... all join one pool
+    if (!['bounce', 'wall', 'kill', 'death', 'music'].includes(key)) return;
+    try {
+      const buf = await actx.decodeAudioData(await (await fetch('sounds/' + encodeURIComponent(f))).arrayBuffer());
+      (bufs[key] = bufs[key] || []).push(buf); console.log('sound loaded:', f);
+      if (key === 'music') startMusic();
+    } catch { console.log('could not load sound:', f); }
+  }));
+}
+function initAudio() {
+  if (actx) { if (actx.state === 'suspended') actx.resume(); return; }
+  const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+  actx = new AC(); master = actx.createGain(); master.gain.value = muted ? 0 : 1; master.connect(actx.destination);
+  sfxGain = actx.createGain(); sfxGain.connect(master); musicGain = actx.createGain(); musicGain.gain.value = MUSIC_VOL; musicGain.connect(master);
+  loadAll();
+}
+function startMusic() {
+  if (!bufs.music || musicOn) return; musicOn = true;
+  const s = actx.createBufferSource(); s.buffer = bufs.music[0]; s.loop = true; s.connect(musicGain); s.start();
+}
+const lastPick = {};
+function sfx(name, rate) {
+  const arr = bufs[name]; if (!arr || !arr.length || !actx) return;
+  let i = Math.floor(Math.random() * arr.length);  // random variant, never the same one twice in a row
+  if (arr.length > 1 && i === lastPick[name]) i = (i + 1 + Math.floor(Math.random() * (arr.length - 1))) % arr.length;
+  lastPick[name] = i;
+  const s = actx.createBufferSource(), g = actx.createGain();
+  s.buffer = arr[i]; s.playbackRate.value = rate || 1; g.gain.value = SFX_VOL[name]; s.connect(g); g.connect(sfxGain); s.start();
+}
+function toggleMute() { muted = !muted; if (master) master.gain.value = muted ? 0 : 1; sndBtn.textContent = muted ? 'sound off' : 'sound on'; }
+sndBtn.onclick = () => { initAudio(); toggleMute(); sndBtn.blur(); };
+let toastT = 0;
+function toast(t) { const el = document.getElementById('toast'); el.textContent = t; el.style.display = 'block'; clearTimeout(toastT); toastT = setTimeout(() => el.style.display = 'none', 4000); }
+
+// input: WASD + arrows (up/down/left/right), Space to brake, touch drag to move
+const down = new Set(); let lastIn = { x: 0, y: 0 }, touch = null;
+const K = { ArrowLeft: 'l', KeyA: 'l', ArrowRight: 'r', KeyD: 'r', ArrowUp: 'u', KeyW: 'u', ArrowDown: 'd', KeyS: 'd' };
+function sendInput() {
+  let x = 0, y = 0;
+  if (touch) { x = touch.x; y = touch.y; }
+  else { x = (down.has('r') ? 1 : 0) - (down.has('l') ? 1 : 0); y = (down.has('d') ? 1 : 0) - (down.has('u') ? 1 : 0); }
+  if (x !== lastIn.x || y !== lastIn.y) { lastIn = { x, y }; send({ k: 'i', x, y }); }
+}
+addEventListener('keydown', e => {
+  initAudio();
+  if (e.target === nameEl && !playing) { if (e.key === 'Enter') play(); return; }
+  if (e.code === 'KeyM') { toggleMute(); return; }
+  if (K[e.code]) { e.preventDefault(); down.add(K[e.code]); sendInput(); }
+  else if (e.code === 'Space') { e.preventDefault(); if (e.repeat) return; if (playing) send({ k: 'b' }); else play(); }
+  else if (e.key === 'Enter' && !playing) play();
+});
+addEventListener('keyup', e => { if (K[e.code]) { down.delete(K[e.code]); sendInput(); } });
+addEventListener('blur', () => { down.clear(); sendInput(); });
+document.addEventListener('visibilitychange', () => { // coming back to the tab: start clean
+  if (document.hidden) { if (actx) actx.suspend(); return; }
+  if (actx) actx.resume();
+  parts.length = 0; rings.length = 0; shake = 0; last = performance.now();
+  for (const p of players.values()) p.tr = [];
+});
+let tOrigin = null;
+cv.addEventListener('touchstart', e => { const t = e.changedTouches[0]; tOrigin = { x: t.clientX, y: t.clientY }; e.preventDefault(); }, { passive: false });
+cv.addEventListener('touchmove', e => {
+  if (!tOrigin) return; const t = e.changedTouches[0], dx = t.clientX - tOrigin.x, dy = t.clientY - tOrigin.y, l = Math.hypot(dx, dy);
+  touch = l > 14 ? { x: dx / l, y: dy / l } : null; sendInput(); e.preventDefault();
+}, { passive: false });
+cv.addEventListener('touchend', () => { tOrigin = null; touch = null; sendInput(); });
+document.getElementById('tb').addEventListener('touchstart', e => { e.preventDefault(); if (playing) send({ k: 'b' }); }, { passive: false });
+
+// pick the two snapshots around render time and blend them
+function sample(rt) {
+  if (!snaps.length) return { list: [], hz: [] };
+  let a = snaps[0], b = null;
+  for (let i = snaps.length - 1; i >= 0; i--) if (snaps[i].ts <= rt) { a = snaps[i]; b = snaps[i + 1] || null; break; }
+  const f = b ? Math.max(0, Math.min(1, (rt - a.ts) / (b.ts - a.ts))) : 0, out = [];
+  for (const [id, pb] of (b || a).m) {
+    const pa = a.m.get(id) || pb;
+    out.push({ id, x: pa.x + (pb.x - pa.x) * f, y: pa.y + (pb.y - pa.y) * f, s: pb.s, t: pb.t, bot: pb.bot, name: pb.name, kills: pb.kills });
+  }
+  const hb = (b || a).h || [], ha = a.h || hb, hz = [];
+  for (let i = 0; i < hb.length; i++) { const q = ha[i] || hb[i]; hz.push([q[0] + (hb[i][0] - q[0]) * f, q[1] + (hb[i][1] - q[1]) * f]); }
+  return { list: out, hz };
+}
+
+// render
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const rt = off === null ? 0 : now - off - DELAY, smp = sample(rt), cur = smp.list, ids = new Set();
+  hazNow = smp.hz;
+  for (const c of cur) {
+    ids.add(c.id); let p = players.get(c.id);
+    if (!p) { p = { tr: [] }; players.set(c.id, p); }
+    Object.assign(p, c, { dx: c.x, dy: c.y });
+    p.tr.push([c.x, c.y]); if (p.tr.length > 12) p.tr.shift();
+  }
+  for (const id of players.keys()) if (!ids.has(id)) players.delete(id);
+  const me = players.get(meId);
+  if (me && playing) { camX = me.dx; camY = me.dy; speedNow = me.s; }
+  zoom += ((1 - 0.3 * (1 - Math.exp(-speedNow / 1500))) - zoom) * (1 - Math.exp(-dt * 3));
+  const sc = Math.min(W, H) / 1100 * zoom;
+  shake *= Math.exp(-dt * 9);
+  const sx = (Math.random() - .5) * shake, sy = (Math.random() - .5) * shake;
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  ctx.setTransform(sc, 0, 0, sc, W / 2 - camX * sc + sx, H / 2 - camY * sc + sy);
+
+  // faint grid so movement reads
+  const S = arena.size; ctx.strokeStyle = '#0d0d10'; ctx.lineWidth = 2; ctx.beginPath();
+  for (let g = 0; g <= S; g += 150) { ctx.moveTo(g, 0); ctx.lineTo(g, S); ctx.moveTo(0, g); ctx.lineTo(S, g); }
+  ctx.stroke();
+  // wall
+  ctx.shadowColor = '#555'; ctx.shadowBlur = 30; ctx.strokeStyle = '#6a6a75'; ctx.lineWidth = 10;
+  ctx.strokeRect(0, 0, S, S); ctx.shadowBlur = 0;
+  // bumpers
+  for (const b of arena.bumpers) {
+    ctx.fillStyle = '#2a2a2e'; ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, 6.283); ctx.fill();
+    ctx.strokeStyle = '#3a3a40'; ctx.lineWidth = 4; ctx.stroke();
+  }
+  // hazards
+  for (const z of hazNow) {
+    ctx.shadowColor = '#a07800'; ctx.shadowBlur = 40 * sc; ctx.fillStyle = '#8a6700';
+    ctx.beginPath(); ctx.arc(z[0], z[1], arena.hr, 0, 6.283); ctx.fill(); ctx.shadowBlur = 0;
+    ctx.strokeStyle = '#c9a227'; ctx.lineWidth = 6; ctx.stroke();
+    ctx.fillStyle = '#6b5000'; ctx.beginPath(); ctx.arc(z[0], z[1], arena.hr * 0.55, 0, 6.283); ctx.fill();
+  }
+  // players
+  for (const p of players.values()) {
+    const mine = p.id === meId, col = mine ? '#ff3040' : '#3a7bff';
+    for (let i = 0; i < p.tr.length; i++) {
+      ctx.globalAlpha = i / p.tr.length * 0.25; ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(p.tr[i][0], p.tr[i][1], arena.r * (0.4 + 0.5 * i / p.tr.length), 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    ctx.shadowColor = col; ctx.shadowBlur = (mine ? 36 : 24) * sc;
+    ctx.fillStyle = col; ctx.beginPath(); ctx.arc(p.dx, p.dy, arena.r, 0, 6.283); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = mine ? '#ffc4c9' : '#cfe0ff'; ctx.beginPath();
+    ctx.arc(p.dx - 5, p.dy - 5, arena.r * 0.35, 0, 6.283); ctx.fill();
+    ctx.font = '16px "Trebuchet MS",sans-serif'; ctx.textAlign = 'center';
+    ctx.fillStyle = mine ? '#ff8b95' : '#7f90b8'; ctx.fillText(p.name, p.dx, p.dy - arena.r - 10);
+  }
+  // mark what killed you
+  if (dead) {
+    let tg = null;
+    if (dead.kid != null) { const k = players.get(dead.kid); if (k) tg = [k.dx, k.dy, arena.r]; }
+    else if (dead.hz != null && hazNow[dead.hz]) tg = [hazNow[dead.hz][0], hazNow[dead.hz][1], arena.hr];
+    if (tg) {
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 5; ctx.setLineDash([14, 10]);
+      ctx.beginPath(); ctx.arc(tg[0], tg[1], (tg[2] + 22) * (1 + 0.12 * Math.sin(now / 90)), 0, 6.283); ctx.stroke(); ctx.setLineDash([]);
+    }
+  }
+  // shockwave rings
+  for (let i = rings.length - 1; i >= 0; i--) {
+    const q = rings[i]; q.life -= dt; if (q.life <= 0) { rings.splice(i, 1); continue; }
+    q.r += 900 * dt; if (q.r < 0) continue;
+    ctx.globalAlpha = q.life / 0.8 * 0.7; ctx.strokeStyle = q.color; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.arc(q.x, q.y, q.r, 0, 6.283); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  // particles
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const q = parts[i]; q.life -= dt; if (q.life <= 0) { parts.splice(i, 1); continue; }
+    q.x += q.vx * dt; q.y += q.vy * dt; q.vx *= 0.96; q.vy *= 0.96;
+    ctx.globalAlpha = q.life / q.max; ctx.fillStyle = q.color; ctx.shadowColor = q.color; ctx.shadowBlur = 12 * sc;
+    ctx.beginPath(); ctx.arc(q.x, q.y, 4, 0, 6.283); ctx.fill();
+  }
+  ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+
+  // HUD
+  if (me && playing) {
+    timerEl.innerHTML = me.t + 's <span style="font-size:16px;color:#7b7b86">' + me.kills + ' kill' + (me.kills === 1 ? '' : 's') + '  |  speed ' + Math.round(me.s) + '</span>';
+  } else timerEl.textContent = '';
+  if ((frame.n = (frame.n || 0) + 1) % 6 === 0) {
+    const all = [...players.values()];
+    const row = (p, i, txt) => `<div class="${p.id === meId ? 'me' : ''}">${i + 1}. ${esc(p.name)} ${txt}</div>`;
+    const byTime = all.slice().sort((a, b) => b.t - a.t).slice(0, 5);
+    const byKills = all.filter(p => p.kills > 0).sort((a, b) => b.kills - a.kills || b.t - a.t).slice(0, 5);
+    hud.innerHTML = '<div class="sub">longest alive</div>' + byTime.map((p, i) => row(p, i, `${p.t}s`)).join('');
+    killsEl.innerHTML = '<div class="sub">most kills</div>' + (byKills.length ? byKills.map((p, i) => row(p, i, p.kills)).join('') : '<div class="sub">none yet</div>');
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+connect();
+</script>
+</body>
+</html>
