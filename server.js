@@ -15,6 +15,13 @@ const BUMPERS = 24;        // grey circles per room
 const WIN_RATIO = 1.15;     // must be 15% faster to shatter someone
 
 const rooms = [];
+
+// ---------- stats: kept in memory; a collector script on your own PC pulls it and saves it to files ----------
+const STATS_KEY = process.env.STATS_KEY || '';   // set this in Render's Environment tab; with no key, /stats is off
+const startedAt = Date.now();
+const stats = { joins: 0, deaths: 0, leaves: 0, peakOnline: 0 };
+const log = []; let logSeq = 0;                  // last 5000 events, each with a rising number n
+function logEv(type, data) { log.push(Object.assign({ n: ++logSeq, t: Date.now(), type }, data)); if (log.length > 5000) log.shift(); }
 let nextId = 1;
 
 const angdiff = (a, b) => Math.atan2(Math.sin(b - a), Math.cos(b - a));
@@ -91,6 +98,10 @@ function kill(room, victim, killer, hz) {
   if (!victim.alive) return;
   victim.alive = false;
   if (killer) killer.kills++;
+  if (!victim.bot) {
+    stats.deaths++;
+    logEv('death', { name: victim.name, survived: Math.floor(victim.t), kills: victim.kills, by: killer ? (killer.bot ? 'bot' : 'player') : 'hazard' });
+  }
   room.ev.push([1, Math.round(victim.x), Math.round(victim.y), victim.id, killer ? killer.id : 0]);
   if (victim.ws && victim.ws.readyState === 1)
     victim.ws.send(JSON.stringify({ k: 'd', t: Math.floor(victim.t), by: killer ? killer.name : 'a hazard',
@@ -261,6 +272,14 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
     return fs.createReadStream(path.join(PUB, 'index.html')).pipe(res);
   }
+  if (url === '/stats') {
+    const q = new URL(req.url, 'http://x').searchParams;
+    if (!STATS_KEY || q.get('key') !== STATS_KEY) { res.writeHead(404); return res.end('Not found'); }
+    const since = Number(q.get('since')) || 0;
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({ now: Date.now(), startedAt, seq: logSeq, online: rooms.reduce((n, r) => n + humans(r), 0),
+      rooms: rooms.length, totals: stats, events: log.filter(e => e.n > since) }));
+  }
   if (url === '/health') {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     return res.end('ok');
@@ -294,8 +313,11 @@ wss.on('connection', ws => {
     const c = cleanName(raw);
     if (!room) {
       room = rooms.find(r => humans(r) < MAX_HUMANS) || makeRoom();
-      me = addPlayer(room, { ws, name: c.name || pickName(room) });
+      me = addPlayer(room, { ws, name: c.name || pickName(room), joinedAt: Date.now() });
       balanceBots(room);
+      const online = rooms.reduce((n, r) => n + humans(r), 0);
+      stats.joins++; stats.peakOnline = Math.max(stats.peakOnline, online);
+      logEv('join', { name: me.name, online });
       ws.send(JSON.stringify({ k: 'w', id: me.id, size: SIZE, r: R, bumpers: room.bumpers, minS: MINS, hr: HAZ_R }));
     } else if (c.name) me.name = c.name;
     else if (c.bad) me.name = pickName(room);
@@ -322,6 +344,8 @@ wss.on('connection', ws => {
 
   ws.on('close', () => {
     if (!room) return;
+    stats.leaves++;
+    logEv('leave', { name: me.name, sessionSec: Math.floor((Date.now() - me.joinedAt) / 1000) });
     room.players.delete(me.id);
     if (humans(room) === 0 && rooms.length > 1) rooms.splice(rooms.indexOf(room), 1);
     else balanceBots(room);
