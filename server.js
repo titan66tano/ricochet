@@ -9,6 +9,7 @@ const MAX_HUMANS = 30;      // per room; extra players start a new room
 const TARGET_POP = 20;      // bots fill the room up to this many total
 const HZ = 30, DT = 1 / HZ;
 const BASE = 460, BOT_BASE = 230, MINS = 110, ACCEL = 6, BOUNCE_GAIN = 22; // no max speed
+const TURN_FALLOFF = 1800;  // higher = tighter turns at high speed for players (was 1200)
 const BRAKE = 0.8;          // each space tap keeps 80% of speed
 const HAZ_R = 70, HAZ_V = 90; // yellow hazard balls: radius, speed
 const BUMPERS = 24;        // grey circles per room
@@ -55,43 +56,57 @@ async function doFlush() {
 let nextId = 1;
 
 const angdiff = (a, b) => Math.atan2(Math.sin(b - a), Math.cos(b - a));
-const NAMES = 'jerry linda harold doris walter betty gerald edna arthur margaret frank dorothy albert helen eugene gladys norman shirley clarence mildred howard ethel leonard irene herbert thelma melvin bernice stanley marjorie milton florence harvey hazel vernon loretta lloyd wilma chester lucille sheldon agnes bernard edith cecil beatrice ralph myrtle earl phyllis wendell geraldine floyd maxine virgil rosalie otis opal burt gertrude nelson mabel russell pauline clifford ida elmer viola herman ruth lester elsie murray dolores wallace nora percy estelle gordon vera june dale joan lyle marian sid carl nancy'.split(' '); // curated, all clean
+const CORE_NAMES = 'jerry linda harold doris walter betty gerald edna arthur margaret frank dorothy albert helen eugene gladys norman shirley clarence mildred howard ethel leonard irene herbert thelma melvin bernice stanley marjorie milton florence harvey hazel vernon loretta lloyd wilma chester lucille sheldon agnes bernard edith cecil beatrice ralph myrtle earl phyllis wendell geraldine floyd maxine virgil rosalie otis opal burt gertrude nelson mabel russell pauline clifford ida elmer viola herman ruth lester elsie murray dolores wallace nora percy estelle gordon vera june dale joan lyle marian sid carl nancy'.split(' '); // curated, all clean
+// larger bank of old-timey first names, nicknames and grandparent words; merged with the core list (duplicates removed)
+const MORE_NAMES = `james john robert michael william david richard charles joseph thomas donald ronald kenneth george paul edward raymond roger dennis larry jerome gene don ron ken jim bob bill tom joe jack harry henry fred ted ray roy lou al art ed ernie eddie johnny bobby billy jimmy tommy ronnie donnie danny barry gary terry perry marvin morris maurice leroy leon lewis louis lawrence lyndon curtis clyde clifton clinton cliff wilbur willard winston woodrow elwood elbert ellis emmett ernest everett felix forrest francis gilbert glenn gus guy homer horace hubert hugh irving isaac ivan jacob jasper jesse joel julius karl kermit lamar lonnie luther mack marion marshall martin mason maynard merle morgan mortimer nathan ned neil newton nolan oscar otto owen patrick pete peter philip quincy randall reginald rex rodney roland rufus rupert sam samuel silas sylvester theodore thurman tobias tony travis troy truman tyrone wade walt warren wayne wesley wilfred willie wilson zeke abe abner alfred alvin amos andy archie barney basil benny bert bertram boyd bruce buck bud buddy burl byron calvin carroll chuck claude clay clem colin dewey dexter dwight dudley eli elias elliott emil emory erwin fletcher garland garrett gideon grover harlan harley harris hiram hollis horton hoyt ira jed jules
+alice ann anna annie anita arlene audrey beverly bonnie brenda carol carolyn carrie catherine charlotte cheryl christine clara claire connie constance cora darlene deborah delores denise diane dixie dora eileen eleanor elaine eliza ella ellen eloise elva emily emma erma esther eunice eva evelyn fern flora frances freda genevieve georgia gloria grace gwen hattie hilda inez jackie jane janie jessie josephine joyce juanita judith judy julia kathleen kathryn katie kay lana laura lois lola lorraine lottie louise lucy lydia mae marcia margie maria marilyn marlene martha marva mary maureen mavis minnie miriam molly muriel naomi nellie nettie nina norma olga olive pamela pat patsy patty pearl peggy penny polly rita roberta robin rosa rose rosemary roxie ruby sadie sally sara sarah sophie stella sue sylvia tillie velma verna veronica virginia vivian willa winifred yvonne zelda zola
+nana papa grandpa granny gramps pops meemaw pawpaw`.split(/\s+/).filter(Boolean);
+const NAMES = [...new Set(CORE_NAMES.concat(MORE_NAMES))];
 const RESERVED = ['otis', 'nancy', 'jerry', 'wanda', 'lucille'];   // fixed names for skilled bots (see PLAN Task 2) — the generator must never output these
-const SKILLED = { otis: 0.85, nancy: 0.75, jerry: 0.8, wanda: 0.9, lucille: 1.0 };   // skilled bots: name -> skill score (lucille best)
+const SKILLED = { otis: 0.76, nancy: 0.64, jerry: 0.70, wanda: 0.84, lucille: 1.0 };   // skilled bots: name -> skill score (lucille best)
 // "typed-in by a real old person" bot-name generator built on the NAMES bases
+const PREFIXES = ['Iam', 'Mr', 'Mrs', 'The', 'Old', 'Big', 'Papa', 'Grandpa', 'Gramps', 'Granny', 'Nana', 'Uncle', 'Aunt', 'Dr', 'Doc', 'Miss', 'Ms', 'Sir', 'Lady', 'Little', 'Lil', 'Just', 'Its', 'Hey', 'Capt', 'Coach', 'Sgt', 'Rev', 'Judge', 'Pop', 'Ol', 'Real', 'Mighty', 'Young', 'Sweet', 'Happy', 'Lucky', 'Retired'];
+const SUFFIX_WORDS = ['Jr', 'Sr', 'III', 'II', 'Man', 'Boy', 'Gal', 'Pa', 'Ma', 'Vet', 'Fish', 'Golf', 'Bingo', 'Fan'];
+const MIDDLES = ['Jo', 'Lou', 'Sue', 'Ann', 'Mae', 'Bob', 'Ray', 'Joe', 'Jean', 'Lee', 'Beth', 'May', 'Dean', 'Earl'];   // "EdnaMae", "BettyLou"
+const STATES = ['TX', 'FL', 'OH', 'MO', 'NY', 'CA', 'IL', 'AZ', 'MI', 'PA', 'KY', 'TN', 'GA', 'NC'];
+const rnd = n => Math.floor(Math.random() * n), pick = a => a[rnd(a.length)];
 function botName(room) {
   const used = new Set([...room.players.values()].map(p => p.name));
-  const cap = b => {                                              // random capitalization
-    const r = Math.random();
-    if (r < 0.55) return b[0].toUpperCase() + b.slice(1);         // mostly Capitalized ("Martha")
-    if (r < 0.80) return b;                                       // plenty all-lowercase ("tom")
-    if (r < 0.95) return b.toUpperCase();                         // some ALL CAPS ("EDNA")
-    return b[0].toUpperCase() + b.slice(1).split('').map(c => Math.random() < 0.3 ? c.toUpperCase() : c).join(''); // rare weird mixed caps ("MaRtha")
+  const num = () => {                                             // number suffixes, the way old people pick them
+    const k = Math.random();
+    const n = k < 0.30 ? String(40 + rnd(60))                     // age-like: "harold72"
+            : k < 0.50 ? String(30 + rnd(36))                     // 2-digit birth year: "edith38"
+            : k < 0.62 ? String(1930 + rnd(36))                   // full birth year: "walter1941"
+            : k < 0.70 ? pick(['1', '2', '3', '7', '11', '12', '21', '77', '99', '00', '01', '123'])
+            : String(rnd(1000));                                  // 1-3 random digits: "larry42"
+    return ['69', '420', '666'].includes(n) ? '47' : n;
   };
   for (let t = 0; t < 150; t++) {
-    const base = NAMES[Math.floor(Math.random() * NAMES.length)];
+    const base = pick(NAMES);
     if (RESERVED.includes(base)) continue;                        // skip bases reserved for skilled bots
+    const m = Math.random(), mode = m < 0.55 ? 'title' : m < 0.80 ? 'lower' : m < 0.95 ? 'upper' : 'mixed';
+    let body = mode === 'lower' ? base : mode === 'upper' ? base.toUpperCase() : base[0].toUpperCase() + base.slice(1);
+    if (mode === 'mixed') body = body[0] + body.slice(1).split('').map(c => Math.random() < 0.3 ? c.toUpperCase() : c).join('');   // "MaRtha"
+    const W = w => mode === 'lower' ? w.toLowerCase() : mode === 'upper' ? w.toUpperCase() : w;   // decoration words follow the same typing style
+    const initial = () => Math.random() < 0.5 ? pick(NAMES)[0].toUpperCase() : String.fromCharCode(65 + rnd(26));
     let pre = '', suf = '';
-    const r = Math.random();
-    if (r >= 0.50) {                                              // ~half the names get some decoration, nothing is most common
-      const d = Math.random();
-      if (d < 0.55) {                                             // number suffixes
-        const k = Math.random();
-        suf = k < 0.40 ? String(30 + Math.floor(Math.random() * 70))                        // age-like: "harold72"
-            : k < 0.70 ? String(47 + Math.floor(Math.random() * 53))                        // year-ish: "edith52"
-            : String(Math.floor(Math.random() * [10, 100, 1000][Math.floor(Math.random() * 3)])); // 1-3 random digits: "larry42"
-      } else if (d < 0.80) {                                      // initial suffix: "MarthM", "BobK"
-        const other = NAMES[Math.floor(Math.random() * NAMES.length)];
-        suf = Math.random() < 0.5 ? other[0].toUpperCase() : String.fromCharCode(65 + Math.floor(Math.random() * 26));
-      } else {                                                    // prefixes: Iam/Mr/Mrs/The/Old/Big
-        pre = ['Iam', 'Mr', 'Mrs', 'The', 'Old', 'Big'][Math.floor(Math.random() * 6)];
-        if (Math.random() < 0.35) suf = String(47 + Math.floor(Math.random() * 53));         // occasional combos: "IamBob47"
-      }
-    }
-    let name = pre + cap(base) + suf;
-    if (name.length > 14) {                                       // truncate the base so the suffix still fits (keep >= 2 letters)
-      const cut = Math.max(2, base.length - (name.length - 14));
-      name = pre + name.slice(pre.length, pre.length + cut) + suf;
+    const d = Math.random();
+    if (d < 0.36) { /* nothing is the most common single outcome */ }
+    else if (d < 0.56) suf = num();                               // "harold72"
+    else if (d < 0.64) suf = initial();                           // "MarthM", "BobK"
+    else if (d < 0.78) { pre = W(pick(PREFIXES)); if (Math.random() < 0.3) suf = num(); }   // "IamBob47", "MrWalter", "GrampsEarl"
+    else if (d < 0.84) suf = W(pick(SUFFIX_WORDS));               // "HaroldJr", "frankgolf"
+    else if (d < 0.89) suf = W(pick(MIDDLES)) + (Math.random() < 0.25 ? num() : '');        // "EdnaMae", "BettyLou", "JimBob"
+    else if (d < 0.92) suf = W(pick(STATES));                     // "WalterTX"
+    else if (d < 0.96) suf = pick(['_', '_', '-']) + (Math.random() < 0.5 ? num() : initial());   // "harold_72", "Martha-K"
+    else if (d < 0.98 && body.length >= 4) body = Math.random() < 0.5 ? body + body.slice(-1) : body[0] + body[2] + body[1] + body.slice(3);   // typo: "Marthaa", "Mratha"
+    else suf = num() + pick(['x', 'xx', 'z']);                    // "bob52xx"
+    if (pre && pre.toLowerCase() === base) continue;              // no "PapaPapa"
+    let name = pre + body + suf;
+    if (name.length > 14) {                                       // truncate the base so the decoration still fits (keep >= 2 letters)
+      const cut = body.length - (name.length - 14);
+      if (cut < 2) continue;
+      name = pre + body.slice(0, cut) + suf;
     }
     if (name.length > 14 || isBad(name)) continue;                // safety net
     if (used.has(name) || RESERVED.includes(name.toLowerCase())) continue;
@@ -174,7 +189,7 @@ function kill(room, victim, killer, hz) {
   if (!victim.alive) return;
   victim.alive = false;
   if (killer) killer.kills++;
-  if (killer && killer.skilled) { killer.ai.cruiseUntil = Date.now() + 4000; killer.ai.tgt = null; }   // skilled bots cruise ~4s after a kill
+  if (killer && killer.skilled) { killer.ai.cruiseUntil = Date.now() + 3000 + Math.random() * 1500; killer.ai.tgt = null; }   // skilled bots cruise ~4s after a kill
   if (!victim.bot) {
     stats.deaths++;
     logEv('death', { name: victim.name, survived: Math.floor(victim.t), kills: victim.kills, by: killer ? (killer.bot ? 'bot' : 'player') : 'hazard' });
@@ -233,60 +248,118 @@ function grazeWant(room, p, now, aim) {
   return Math.atan2(b.y - p.y, b.x - p.x) + Math.asin(Math.min(1, b.r * aim / dist)) * p.ai.side;
 }
 
-// skilled bots: same physics, same starting speed, only better decisions
+// graze bumpers for speed (skilled version): never re-target the bumper just hit (it gives no boost),
+// and swing past on whichever side needs the smaller turn
+function grazeSkilled(room, p, now, aim) {
+  let b = p.ai.b;
+  const last = room.bumpers[p.lastB];
+  if (!b || b === last || now > p.ai.until || Math.hypot(b.x - p.x, b.y - p.y) < b.r + R + 40) {
+    let bestScore = Infinity, pick = null;
+    for (const c of room.bumpers) {
+      if (c === p.ai.b || c === last) continue;
+      const d = Math.hypot(c.x - p.x, c.y - p.y);
+      if (d < c.r + R + 60) continue;
+      const sc = d + 500 * Math.abs(angdiff(p.a, Math.atan2(c.y - p.y, c.x - p.x))) + Math.random() * 200;
+      if (sc < bestScore) { bestScore = sc; pick = c; }
+    }
+    b = pick || b;
+    p.ai.b = b; p.ai.until = now + 2500;
+    if (b) p.ai.side = angdiff(Math.atan2(b.y - p.y, b.x - p.x), p.a) >= 0 ? 1 : -1;
+  }
+  if (!b) return null;
+  const dist = Math.max(b.r, Math.hypot(b.x - p.x, b.y - p.y));
+  return Math.atan2(b.y - p.y, b.x - p.x) + Math.asin(Math.min(1, b.r * aim / dist)) * p.ai.side;
+}
+
+// skilled bots: same physics, same starting speed, only better decisions. Every edge scales with p.sk via q (lucille 1.0 is the top),
+// so the strongest bot stands out over time without any hidden bonus.
 function skilledThink(room, p) {
-  const now = Date.now();
-  if (now < p.ai.next) return;
-  p.ai.next = now + (140 + Math.random() * 180) * (1.15 - 0.3 * p.sk);   // reacts faster than normal bots; lucille quickest, still human-ish
+  const now = Date.now(), ai = p.ai, q = (p.sk - 0.6) / 0.4;           // q: 0.15 (weakest skilled bot) .. 1.0 (lucille)
+  if (now < ai.next) return;
+  ai.next = now + (100 + Math.random() * 160) * (1.3 - 0.5 * q);      // human-ish reaction, a bit quicker than normal bots (they use 220-470ms)
   let want = null;
 
-  // hazards first: bigger lookahead than normal bots, brake more reliably when dodging
-  const look = Math.max(380, p.s * 0.9);
-  const lx = p.x + Math.cos(p.a) * look, ly = p.y + Math.sin(p.a) * look;
-  const hzd = room.hazards.find(z => Math.hypot(z.x - lx, z.y - ly) < HAZ_R + 130 || Math.hypot(z.x - p.x, z.y - p.y) < HAZ_R + 140);
-  if (hzd) {
-    want = Math.atan2(p.y - hzd.y, p.x - hzd.x);
-    if (Math.abs(angdiff(p.a, want)) > 1.1) p.s = Math.max(MINS, p.s * 0.9);
+  // 1) hazards: predict where each slow yellow ball will be when we get there, then swing around the side of it
+  const look = Math.max(340 + 60 * q, p.s * (0.8 + 0.15 * q)), hm = 80 + 80 * q;               // lookahead and safety margin grow with skill
+  let hz = null, hzClose = false;
+  for (const z of room.hazards) {
+    const dist = Math.hypot(z.x - p.x, z.y - p.y);
+    if (dist < HAZ_R + R + hm + 40) { hz = z; hzClose = dist < HAZ_R + R + 70; break; }
+    for (const f of [0.4, 0.7, 1]) {
+      const reach = look * f, te = reach / Math.max(60, p.s);
+      if (Math.hypot(z.x + z.vx * te - (p.x + Math.cos(p.a) * reach), z.y + z.vy * te - (p.y + Math.sin(p.a) * reach)) < HAZ_R + R + hm) { hz = z; break; }
+    }
+    if (hz) break;
+  }
+  if (hz) {
+    const toH = Math.atan2(hz.y - p.y, hz.x - p.x);
+    want = hzClose ? toH + Math.PI : toH + (angdiff(p.a, toH) >= 0 ? -1 : 1) * (Math.PI / 2 + 0.3);
+    if (hzClose && Math.abs(angdiff(p.a, want)) > 1.6) p.s = Math.max(MINS, p.s * 0.9);   // only a small brake, and only in a real emergency
   }
 
-  // fairness: never hunt very fresh spawns; if one appears right next to us, back off
+  // 2) threats: any clearly faster ball heading my way (human, normal bot or another skilled bot) makes me run away
+  if (want === null) {
+    let thr = null, worst = 0;
+    for (const o of room.players.values()) {
+      if (o === p || !o.alive || o.s < p.s * 1.12) continue;
+      const dx = p.x - o.x, dy = p.y - o.y, d = Math.hypot(dx, dy);
+      const range = (230 + 0.5 * o.s) * (0.75 + 0.35 * q);
+      if (d > range) continue;
+      if (Math.abs(angdiff(o.a, Math.atan2(dy, dx))) > 1.0 && d > 170) continue;   // not aimed at me
+      if (range - d > worst) { worst = range - d; thr = o; }
+    }
+    if (thr && Math.random() < 0.45 + 0.55 * q) {                         // how reliably a bot notices and reacts is the big skill difference: lucille almost never misses
+      want = Math.atan2(p.y - thr.y, p.x - thr.x);                        // run straight away from it (testing showed this beats sidestepping by a wide margin)
+      ai.tgt = null;
+    }
+  }
+
+  // 3) fairness: never hunt very fresh spawns; if one appears right next to us, back off
   if (want === null) for (const o of room.players.values()) {
     if (o === p || !o.alive || o.t >= 3) continue;
-    if (Math.hypot(o.x - p.x, o.y - p.y) < 350) { want = Math.atan2(p.y - o.y, p.x - o.x); p.ai.tgt = null; break; }
+    if (Math.hypot(o.x - p.x, o.y - p.y) < 350) { want = Math.atan2(p.y - o.y, p.x - o.x); ai.tgt = null; break; }
   }
 
-  // chase with prediction — unless cruising after a kill or cooling down from a broken-off chase
-  if (want === null && now >= p.ai.cruiseUntil && now >= p.ai.dropUntil) {
-    let tgt = room.players.get(p.ai.tgt);
-    if (tgt && (!tgt.alive || tgt.t < 3)) tgt = null;                    // target died or respawned fresh
-    if (!tgt) {                                                         // acquire nearest eligible target, any tier
-      let bd = 700;
+  // 4) chase a ball I can actually beat (15% speed edge needed to shatter it) — unless cruising after a kill or cooling down after a broken-off chase
+  if (want === null && now >= ai.cruiseUntil && now >= ai.dropUntil) {
+    const need = 1.26 - 0.09 * q;                                        // speed edge required to start a chase
+    let tgt = room.players.get(ai.tgt);
+    if (tgt && (!tgt.alive || tgt.t < 3 || p.s < tgt.s * need * 0.95)) { tgt = null; ai.tgt = null; }   // died, respawned fresh, or no longer slow enough
+    if (!tgt) {
+      let bs = Infinity;
+      const radius = 500 + 350 * q;
       for (const o of room.players.values()) {
-        if (o === p || !o.alive || o.t < 3) continue;
+        if (o === p || !o.alive || o.t < 3 || p.s < o.s * need) continue;
         const d = Math.hypot(o.x - p.x, o.y - p.y);
-        if (d < bd) { bd = d; tgt = o; }
+        if (d > radius) continue;
+        const sc = d + 250 * Math.abs(angdiff(p.a, Math.atan2(o.y - p.y, o.x - p.x)));
+        if (sc < bs) { bs = sc; tgt = o; }
       }
-      if (tgt) { p.ai.tgt = tgt.id; p.ai.chaseSince = now; }
+      if (tgt) { ai.tgt = tgt.id; ai.chaseSince = now; ai.chaseLimit = (3000 + Math.random() * 3000) * (0.85 + 0.3 * q); }
     }
-    if (tgt && now - p.ai.chaseSince > 5000) {                          // chased ~5s without a kill: break it off
-      p.ai.tgt = null; p.ai.dropUntil = now + 2500; tgt = null;
+    if (tgt && now - ai.chaseSince > ai.chaseLimit) {                     // sometimes break the chase off
+      ai.tgt = null; ai.dropUntil = now + 2000 + Math.random() * 1500; tgt = null;
     }
     if (tgt) {
-      const d = Math.hypot(tgt.x - p.x, tgt.y - p.y);
-      if (tgt.s > p.s * 1.1 && d < 300 && Math.random() < 0.5) {         // clearly faster ball close by: flee
-        want = Math.atan2(tgt.y - p.y, tgt.x - p.x) + Math.PI;
-        p.ai.tgt = null;
-      } else if (p.s > tgt.s * (1.2 - 0.1 * p.sk)) {                     // enough speed margin: aim at the intercept point
-        const lead = p.sk * Math.min(0.8, d / 900);                      // prediction strength scales with skill, capped so it's imperfect
-        const tt = Math.min(d / Math.max(60, p.s), 1.2) * lead;          // seconds ahead we aim
-        const ang = Math.atan2(tgt.y + Math.sin(tgt.a) * tgt.s * tt - p.y, tgt.x + Math.cos(tgt.a) * tgt.s * tt - p.x);
-        want = ang;
-        if (Math.abs(angdiff(p.a, ang)) > 1.2) p.s = Math.max(MINS, p.s * 0.88);   // brake a little before sharp turns
+      // intercept: solve for the time t where I (at my speed) meet the target moving in a straight line; aim only part-way for lower skill
+      const rx = tgt.x - p.x, ry = tgt.y - p.y, vx = Math.cos(tgt.a) * tgt.s, vy = Math.sin(tgt.a) * tgt.s;
+      const qa = vx * vx + vy * vy - p.s * p.s, qb = 2 * (rx * vx + ry * vy), qc = rx * rx + ry * ry;
+      let t = Math.hypot(rx, ry) / Math.max(60, p.s);
+      const disc = qb * qb - 4 * qa * qc;
+      if (Math.abs(qa) > 1e-6 && disc >= 0) {
+        const r1 = (-qb - Math.sqrt(disc)) / (2 * qa), r2 = (-qb + Math.sqrt(disc)) / (2 * qa);
+        const cand = [r1, r2].filter(x => x > 0);
+        if (cand.length) t = Math.min(...cand);
       }
+      const tt = Math.min(t, 1.5) * (0.45 + 0.5 * q);
+      const ang = Math.atan2(ry + vy * tt, rx + vx * tt);
+      want = ang;
+      const d = Math.hypot(rx, ry);
+      if (Math.abs(angdiff(p.a, ang)) > 1.5 && p.s > 420 && d > 250 && now - (ai.lb || 0) > 900) { p.s *= 0.94; ai.lb = now; }   // tiny brake before a sharp turn, not a standstill
     }
   }
 
-  if (want === null) want = grazeWant(room, p, now, 0.6 - 0.25 * p.sk);   // graze bumpers for speed; tighter aim with skill
+  if (want === null) want = grazeSkilled(room, p, now, 0.6 - 0.35 * q);   // graze bumpers for speed; tighter aim with skill
   p.want = want;
 }
 
@@ -294,7 +367,13 @@ function step(room) {
   const now = Date.now();
   let maxS = 0;
   for (const p of room.players.values()) {
-    if (!p.alive) { if (p.bot && now > p.respawnAt) spawn(room, p); continue; }
+    if (!p.alive) {
+      if (p.bot && now > p.respawnAt) {
+        if (!p.skilled && Math.random() < 0.35) p.name = botName(room);   // regular bots sometimes come back as a "different person"
+        spawn(room, p);
+      }
+      continue;
+    }
     if (p.bot) { if (p.skilled) skilledThink(room, p); else botThink(room, p); }
     maxS = Math.max(maxS, p.s);
   }
@@ -308,7 +387,7 @@ function sub(room, dt) {
     p.t += dt;
     p.s += ACCEL * dt;
     if (p.want !== null) {
-      const rate = 6 / (1 + p.s / 1200) * dt * (p.bot ? 0.7 : 1), d = angdiff(p.a, p.want);
+      const rate = 6 / (1 + p.s / (p.bot ? 1200 : TURN_FALLOFF)) * dt * (p.bot ? 0.7 : 1), d = angdiff(p.a, p.want); // humans keep more turning ability at high speed; bots unchanged
       p.a += Math.max(-rate, Math.min(rate, d));
     }
     p.x += Math.cos(p.a) * p.s * dt; p.y += Math.sin(p.a) * p.s * dt;
@@ -361,11 +440,26 @@ function sub(room, dt) {
 function balanceBots(room) {
   const bots = [...room.players.values()].filter(p => p.bot);
   const want = Math.max(0, TARGET_POP - humans(room));
-  for (let i = bots.length; i < want; i++) {
-    const b = addPlayer(room, { bot: true, name: pickName(room) });
+  // shrinking: normal bots go first (newest first), then skilled bots weakest first, so lucille is the last one standing
+  const rank = b => b.skilled ? 1000 + b.sk : -b.id;
+  bots.sort((a, b) => rank(a) - rank(b));
+  for (let i = bots.length; i > want; i--) room.players.delete(bots.shift().id);
+  // growing: bring back any missing skilled bots first (strongest first), then fill up with normal bots
+  const have = new Set(bots.filter(b => b.skilled).map(b => b.name));
+  const missing = Object.keys(SKILLED).filter(n => !have.has(n)).sort((a, b) => SKILLED[b] - SKILLED[a]);
+  for (let n = bots.length; n < want; n++) {
+    const name = missing.shift();
+    const b = name ? addPlayer(room, { bot: true, skilled: true, sk: SKILLED[name], name })
+                   : addPlayer(room, { bot: true, name: pickName(room) });
     spawn(room, b);
   }
-  for (let i = bots.length; i > want; i--) room.players.delete(bots[i - 1].id);
+}
+
+// every so often a regular bot "leaves" and balanceBots brings in someone new, so the crowd keeps rotating
+function churnBots(room) {
+  if (Math.random() > 1 / 25) return;                             // about one swap per room every ~25s
+  const normals = [...room.players.values()].filter(p => p.bot && !p.skilled);
+  if (normals.length > 3) room.players.delete(normals[rnd(normals.length)].id);
 }
 
 function snapshot(room) {
@@ -386,7 +480,7 @@ let tickCount = 0;
 function tickAll() {
   tickCount++;
   for (const room of rooms) {
-    if (tickCount % HZ === 0) balanceBots(room);
+    if (tickCount % HZ === 0) { churnBots(room); balanceBots(room); }
     step(room); snapshot(room);
   }
 }

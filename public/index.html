@@ -27,7 +27,23 @@
   #help .tc { display:none; }
   #dead { position:fixed; top:16%; left:0; right:0; text-align:center; display:none; pointer-events:none; font-size:20px; text-shadow:0 0 10px #000; }
   #dead .big { font-size:clamp(28px,6vw,52px); color:var(--me); text-shadow:0 0 24px rgba(255,48,64,.7); margin-bottom:8px; }
-  #snd { position:fixed; left:14px; bottom:14px; z-index:5; background:rgba(255,255,255,.06); color:var(--dim); border:1px solid #26262c; border-radius:6px; padding:6px 10px; font-size:13px; cursor:pointer; }
+  #ctl { position:fixed; left:14px; bottom:14px; z-index:5; display:flex; gap:8px; }
+  #ctl button { background:rgba(255,255,255,.06); color:var(--dim); border:1px solid #26262c; border-radius:6px; padding:6px 10px; font-size:13px; cursor:pointer; font-family:inherit; }
+  #ctl button:hover { color:var(--ink); }
+  #mpanel { position:fixed; inset:0; z-index:10; display:none; align-items:center; justify-content:center; background:rgba(0,0,0,.6); }
+  #mbox { background:#0c0c0e; border:1px solid #2c2c33; border-radius:10px; padding:18px; width:min(320px,86vw); box-sizing:border-box; display:flex; flex-direction:column; gap:10px; }
+  #mbox h2 { margin:0 0 2px; font-size:18px; font-weight:normal; color:var(--dim); text-align:center; letter-spacing:.06em; }
+  #mlist { display:flex; flex-direction:column; gap:6px; max-height:56vh; overflow-y:auto; touch-action:pan-y; }
+  #mlist button, #mclose { background:rgba(255,255,255,.05); color:var(--ink); border:1px solid #26262c; border-radius:6px; padding:10px 12px; font-size:16px; cursor:pointer; text-align:left; font-family:inherit; }
+  #mlist button:hover, #mclose:hover { border-color:#44444c; }
+  #mlist button.sel { border-color:var(--me); color:var(--me); }
+  #mlist .none { color:var(--dim); }
+  #mlist .sel.none { color:var(--me); }
+  #mlist .empty { color:var(--dim); font-size:14px; text-align:center; padding:8px; }
+  #mclose { text-align:center; color:var(--dim); }
+  #hud .row, #kills .row { display:flex; justify-content:space-between; gap:20px; min-width:150px; }
+  #hud .row span:last-child, #kills .row span:last-child { font-variant-numeric:tabular-nums; }
+  #hud .row span:first-child, #kills .row span:first-child { white-space:nowrap; }
   #toast { position:fixed; top:64px; left:0; right:0; text-align:center; color:#ffb347; display:none; pointer-events:none; text-shadow:0 0 8px #000; }
   #hud { position:fixed; top:12px; right:14px; text-align:right; font-size:21px; line-height:1.5; pointer-events:none;
     text-shadow:0 0 6px #000; }
@@ -49,7 +65,8 @@
 <div id="hud"></div>
 <div id="kills"></div>
 <div id="touch"><button id="tb" aria-label="Brake">BRAKE</button></div>
-<button id="snd">sound on</button>
+<div id="ctl"><button id="snd">sound on</button><button id="musicBtn">music</button></div>
+<div id="mpanel"><div id="mbox"><h2>MUSIC</h2><div id="mlist"></div><button id="mclose">Close</button></div></div>
 <div id="toast"></div>
 <div id="menu">
   <h1 id="title">RICOCHET</h1>
@@ -165,8 +182,13 @@ function burst(x, y, color, n, big) {
 
 // ---- sound: drop files in the sounds folder (see sounds/README.txt) ----
 const SFX_VOL = { bounce: 0.7, wall: 0.5, kill: 0.9, death: 1.0 }, MUSIC_VOL = 0.3;
-let actx = null, master = null, sfxGain = null, musicGain = null, bufs = {}, muted = false, musicOn = false;
-const sndBtn = document.getElementById('snd');
+let actx = null, master = null, sfxGain = null, musicGain = null, bufs = {}, muted = false;
+const sndBtn = document.getElementById('snd'), musicBtn = document.getElementById('musicBtn');
+const mpanel = document.getElementById('mpanel'), mlist = document.getElementById('mlist');
+let musicList = [], musicSel = null, curSrc = null, musicReq = 0; const musicBuf = {};
+try { musicSel = localStorage.getItem('rmusic'); } catch {}
+if (musicSel === '__none') musicSel = null; // "no music" only lasts for the current visit, so a new visit always starts with music
+const defaultTrack = () => musicList.find(t => t.title.toLowerCase() === 'basic') || musicList[0];
 async function loadAll() {
   let files = [];
   try { files = await (await fetch('sounds/list')).json(); } catch {}
@@ -178,13 +200,18 @@ async function loadAll() {
   }
   await Promise.all(Object.entries(pick).map(async ([base, { f }]) => {
     const key = /^bounce\d*$/.test(base) ? 'bounce' : base; // bounce, bounce1, bounce2... all join one pool
-    if (!['bounce', 'wall', 'kill', 'death', 'music'].includes(key)) return;
+    if (!['bounce', 'wall', 'kill', 'death'].includes(key)) return;
     try {
       const buf = await actx.decodeAudioData(await (await fetch('sounds/' + encodeURIComponent(f))).arrayBuffer());
       (bufs[key] = bufs[key] || []).push(buf); console.log('sound loaded:', f);
-      if (key === 'music') startMusic();
     } catch { console.log('could not load sound:', f); }
   }));
+  // music tracks: files named music_thetitle.(wav|mp3|ogg) -> shown as "thetitle"
+  musicList = Object.entries(pick).filter(([b]) => /^music(_.+)?$/.test(b)).map(([b, { f }]) => ({
+    f, title: b === 'music' ? 'Music' : f.replace(/\.(wav|mp3|ogg)$/i, '').replace(/^music_/i, '').replace(/_/g, ' ')
+  })).sort((a, b) => a.title.localeCompare(b.title));
+  renderMusic();
+  if (musicSel !== '__none') playTrack(musicList.find(t => t.f === musicSel) || defaultTrack());
 }
 function initAudio() {
   if (actx) { if (actx.state === 'suspended') actx.resume(); return; }
@@ -193,10 +220,40 @@ function initAudio() {
   sfxGain = actx.createGain(); sfxGain.connect(master); musicGain = actx.createGain(); musicGain.gain.value = MUSIC_VOL; musicGain.connect(master);
   loadAll();
 }
-function startMusic() {
-  if (!bufs.music || musicOn) return; musicOn = true;
-  const s = actx.createBufferSource(); s.buffer = bufs.music[0]; s.loop = true; s.connect(musicGain); s.start();
+function stopMusic() { if (curSrc) { try { curSrc.stop(); } catch {} curSrc = null; } }
+async function playTrack(t) {
+  const req = ++musicReq; stopMusic();
+  if (!t || !actx) return;
+  let buf = musicBuf[t.f];
+  if (!buf) {
+    try { buf = musicBuf[t.f] = await actx.decodeAudioData(await (await fetch('sounds/' + encodeURIComponent(t.f))).arrayBuffer()); }
+    catch { console.log('could not load music:', t.f); return; }
+  }
+  if (req !== musicReq) return; // a newer pick came in while this one was loading
+  const s = actx.createBufferSource(); s.buffer = buf; s.loop = true; s.connect(musicGain); s.start(); curSrc = s;
 }
+function selectMusic(f) {
+  musicSel = f; try { if (f !== '__none') localStorage.setItem('rmusic', f); } catch {}
+  renderMusic(); playTrack(f === '__none' ? null : musicList.find(t => t.f === f));
+}
+function renderMusic() {
+  const cur = musicSel === '__none' ? '__none' : (musicList.find(t => t.f === musicSel) || defaultTrack() || {}).f;
+  mlist.innerHTML = '';
+  const add = (label, f, cls) => {
+    const b = document.createElement('button'); b.textContent = label; b.className = (cls || '') + (f === cur ? ' sel' : '');
+    b.onclick = () => { initAudio(); selectMusic(f); b.blur(); }; mlist.appendChild(b);
+  };
+  add('No music (sound effects only)', '__none', 'none');
+  for (const t of musicList) add(t.title, t.f);
+  if (!musicList.length) { const d = document.createElement('div'); d.className = 'empty'; d.textContent = 'No music files found. Add files named music_title.mp3 to the sounds folder.'; mlist.appendChild(d); }
+}
+function openMusic() { initAudio(); renderMusic(); mpanel.style.display = 'flex'; }
+function closeMusic() { mpanel.style.display = 'none'; }
+musicBtn.onclick = () => { openMusic(); musicBtn.blur(); };
+document.getElementById('mclose').onclick = closeMusic;
+mpanel.addEventListener('pointerdown', e => { if (e.target === mpanel) closeMusic(); });
+for (const ev of ['pointerdown', 'click', 'touchend', 'keydown']) addEventListener(ev, () => initAudio(), { capture: true }); // browsers only allow audio after a first tap/click/key (iOS needs touchend/click)
+initAudio(); // build the audio context and load/decode the music now (it starts out suspended); the first click/key only has to resume it, so music starts instantly
 const lastPick = {};
 function sfx(name, rate) {
   const arr = bufs[name]; if (!arr || !arr.length || !actx) return;
@@ -222,6 +279,7 @@ function sendInput() {
 }
 addEventListener('keydown', e => {
   initAudio();
+  if (mpanel.style.display === 'flex') { if (e.code === 'Escape') { closeMusic(); return; } if (!playing) return; } // mid-game the panel is just a dim overlay: controls keep working
   if (e.target === nameEl && !playing) { if (e.key === 'Enter') play(); return; }
   if (e.code === 'KeyM') { toggleMute(); return; }
   if (K[e.code]) { e.preventDefault(); down.add(K[e.code]); sendInput(); }
@@ -348,11 +406,12 @@ function frame(now) {
 
   // HUD
   if (me && playing) {
-    timerEl.innerHTML = me.t + 's <span style="font-size:16px;color:#7b7b86">' + me.kills + ' kill' + (me.kills === 1 ? '' : 's') + '  |  speed ' + Math.round(me.s) + '</span>';
+    timerEl.textContent = me.t + 's  |  ' + me.kills + ' kill' + (me.kills === 1 ? '' : 's');
   } else timerEl.textContent = '';
   if ((frame.n = (frame.n || 0) + 1) % 6 === 0) {
     const all = [...players.values()];
-    const row = (p, i, txt) => `<div class="${p.id === meId ? 'me' : ''}">${i + 1}. ${esc(p.name)} ${txt}</div>`;
+    const short = n => { n = esc(n); return n.length > 10 ? n.slice(0, 9) + '…' : n; };
+    const row = (p, i, txt) => `<div class="row ${p.id === meId ? 'me' : ''}"><span>${short(p.name)}</span><span>${txt}</span></div>`;
     const byTime = all.slice().sort((a, b) => b.t - a.t).slice(0, 5);
     const byKills = all.filter(p => p.kills > 0).sort((a, b) => b.kills - a.kills || b.t - a.t).slice(0, 5);
     hud.innerHTML = '<div class="sub">longest alive</div>' + byTime.map((p, i) => row(p, i, `${p.t}s`)).join('');
