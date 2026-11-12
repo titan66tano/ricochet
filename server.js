@@ -56,11 +56,52 @@ let nextId = 1;
 
 const angdiff = (a, b) => Math.atan2(Math.sin(b - a), Math.cos(b - a));
 const NAMES = 'jerry linda harold doris walter betty gerald edna arthur margaret frank dorothy albert helen eugene gladys norman shirley clarence mildred howard ethel leonard irene herbert thelma melvin bernice stanley marjorie milton florence harvey hazel vernon loretta lloyd wilma chester lucille sheldon agnes bernard edith cecil beatrice ralph myrtle earl phyllis wendell geraldine floyd maxine virgil rosalie otis opal burt gertrude nelson mabel russell pauline clifford ida elmer viola herman ruth lester elsie murray dolores wallace nora percy estelle gordon vera june dale joan lyle marian sid carl nancy'.split(' '); // curated, all clean
-function pickName(room) {
+const RESERVED = ['otis', 'nancy', 'jerry', 'wanda', 'lucille'];   // fixed names for skilled bots (see PLAN Task 2) — the generator must never output these
+// "typed-in by a real old person" bot-name generator built on the NAMES bases
+function botName(room) {
   const used = new Set([...room.players.values()].map(p => p.name));
-  const free = NAMES.filter(n => !used.has(n)), pool = free.length ? free : NAMES;
+  const cap = b => {                                              // random capitalization
+    const r = Math.random();
+    if (r < 0.55) return b[0].toUpperCase() + b.slice(1);         // mostly Capitalized ("Martha")
+    if (r < 0.80) return b;                                       // plenty all-lowercase ("tom")
+    if (r < 0.95) return b.toUpperCase();                         // some ALL CAPS ("EDNA")
+    return b[0].toUpperCase() + b.slice(1).split('').map(c => Math.random() < 0.3 ? c.toUpperCase() : c).join(''); // rare weird mixed caps ("MaRtha")
+  };
+  for (let t = 0; t < 150; t++) {
+    const base = NAMES[Math.floor(Math.random() * NAMES.length)];
+    if (RESERVED.includes(base)) continue;                        // skip bases reserved for skilled bots
+    let pre = '', suf = '';
+    const r = Math.random();
+    if (r >= 0.50) {                                              // ~half the names get some decoration, nothing is most common
+      const d = Math.random();
+      if (d < 0.55) {                                             // number suffixes
+        const k = Math.random();
+        suf = k < 0.40 ? String(30 + Math.floor(Math.random() * 70))                        // age-like: "harold72"
+            : k < 0.70 ? String(47 + Math.floor(Math.random() * 53))                        // year-ish: "edith52"
+            : String(Math.floor(Math.random() * [10, 100, 1000][Math.floor(Math.random() * 3)])); // 1-3 random digits: "larry42"
+      } else if (d < 0.80) {                                      // initial suffix: "MarthM", "BobK"
+        const other = NAMES[Math.floor(Math.random() * NAMES.length)];
+        suf = Math.random() < 0.5 ? other[0].toUpperCase() : String.fromCharCode(65 + Math.floor(Math.random() * 26));
+      } else {                                                    // prefixes: Iam/Mr/Mrs/The/Old/Big
+        pre = ['Iam', 'Mr', 'Mrs', 'The', 'Old', 'Big'][Math.floor(Math.random() * 6)];
+        if (Math.random() < 0.35) suf = String(47 + Math.floor(Math.random() * 53));         // occasional combos: "IamBob47"
+      }
+    }
+    let name = pre + cap(base) + suf;
+    if (name.length > 14) {                                       // truncate the base so the suffix still fits (keep >= 2 letters)
+      const cut = Math.max(2, base.length - (name.length - 14));
+      name = pre + name.slice(pre.length, pre.length + cut) + suf;
+    }
+    if (name.length > 14 || isBad(name)) continue;                // safety net
+    if (used.has(name) || RESERVED.includes(name.toLowerCase())) continue;
+    return name;
+  }
+  // graceful fallback after many failed tries: plain unused name, like the old logic
+  const free = NAMES.filter(n => !used.has(n) && !RESERVED.includes(n));
+  const pool = free.length ? free : NAMES.filter(n => !RESERVED.includes(n));
   return pool[Math.floor(Math.random() * pool.length)];
 }
+function pickName(room) { return botName(room); }                 // every regular bot uses the generator
 
 const BAD_SUB = 'fuck shit bitch cunt pussy penis vagina whore slut nigg fagg retard rapist nazi hitler porn cock twat wank bastard dildo blowjob boob nipple jizz molest pedo genital testicle scrotum clitoris orgasm erotic horny masturbat cumshot asshole'.split(' ');   // blocked anywhere in a name
 const BAD_TOK = new Set('ass arse anus anal tit tits cum sex sexy rape dick dik fag dyke kkk hoe thot coon spic kike chink gook nig nude nudes'.split(' ')); // blocked as a whole word
