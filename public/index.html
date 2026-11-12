@@ -198,7 +198,14 @@ async function loadAll() {
     const base = m[1].toLowerCase(), ext = m[2].toLowerCase();
     if (!(base in pick) || rank[ext] < rank[pick[base].ext]) pick[base] = { f, ext };
   }
-  await Promise.all(Object.entries(pick).map(async ([base, { f }]) => {
+  // music tracks: files named music_thetitle.(wav|mp3|ogg) -> shown as "thetitle"
+  musicList = Object.entries(pick).filter(([b]) => /^music(_.+)?$/.test(b)).map(([b, { f }]) => ({
+    f, title: b === 'music' ? 'Music' : f.replace(/\.(wav|mp3|ogg)$/i, '').replace(/^music_/i, '').replace(/_/g, ' ')
+  })).sort((a, b) => a.title.localeCompare(b.title));
+  renderMusic();
+  const first = musicSel === '__none' ? null : (musicList.find(t => t.f === musicSel) || defaultTrack());
+  const startP = first ? playTrack(first) : Promise.resolve();   // the music starts downloading first, not after the sound effects
+  const sfxP = Promise.all(Object.entries(pick).map(async ([base, { f }]) => {
     const key = /^bounce\d*$/.test(base) ? 'bounce' : base; // bounce, bounce1, bounce2... all join one pool
     if (!['bounce', 'wall', 'kill', 'death'].includes(key)) return;
     try {
@@ -206,12 +213,8 @@ async function loadAll() {
       (bufs[key] = bufs[key] || []).push(buf); console.log('sound loaded:', f);
     } catch { console.log('could not load sound:', f); }
   }));
-  // music tracks: files named music_thetitle.(wav|mp3|ogg) -> shown as "thetitle"
-  musicList = Object.entries(pick).filter(([b]) => /^music(_.+)?$/.test(b)).map(([b, { f }]) => ({
-    f, title: b === 'music' ? 'Music' : f.replace(/\.(wav|mp3|ogg)$/i, '').replace(/^music_/i, '').replace(/_/g, ' ')
-  })).sort((a, b) => a.title.localeCompare(b.title));
-  renderMusic();
-  if (musicSel !== '__none') playTrack(musicList.find(t => t.f === musicSel) || defaultTrack());
+  await Promise.all([startP, sfxP]);
+  for (const t of musicList) loadTrack(t);   // then quietly load every other track so picking one in the panel is instant
 }
 function initAudio() {
   if (actx) { if (actx.state === 'suspended') actx.resume(); return; }
@@ -221,15 +224,17 @@ function initAudio() {
   loadAll();
 }
 function stopMusic() { if (curSrc) { try { curSrc.stop(); } catch {} curSrc = null; } }
+function loadTrack(t) {   // one download+decode per track, cached
+  return musicBuf[t.f] || (musicBuf[t.f] = (async () => {
+    try { return await actx.decodeAudioData(await (await fetch('sounds/' + encodeURIComponent(t.f))).arrayBuffer()); }
+    catch { console.log('could not load music:', t.f); delete musicBuf[t.f]; return null; }
+  })());
+}
 async function playTrack(t) {
   const req = ++musicReq; stopMusic();
   if (!t || !actx) return;
-  let buf = musicBuf[t.f];
-  if (!buf) {
-    try { buf = musicBuf[t.f] = await actx.decodeAudioData(await (await fetch('sounds/' + encodeURIComponent(t.f))).arrayBuffer()); }
-    catch { console.log('could not load music:', t.f); return; }
-  }
-  if (req !== musicReq) return; // a newer pick came in while this one was loading
+  const buf = await loadTrack(t);
+  if (!buf || req !== musicReq) return; // failed, or a newer pick came in while this one was loading
   const s = actx.createBufferSource(); s.buffer = buf; s.loop = true; s.connect(musicGain); s.start(); curSrc = s;
 }
 function selectMusic(f) {

@@ -524,7 +524,7 @@ const server = http.createServer((req, res) => {
     const file = path.normalize(path.join(SOUNDS, url.slice(8)));
     const type = MIME[path.extname(file).toLowerCase()];
     if (type && file.startsWith(SOUNDS + path.sep) && fs.existsSync(file)) {
-      res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
+      res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=3600' }); // browsers keep the files for an hour, so repeat visits skip the download
       return fs.createReadStream(file).pipe(res);
     }
   }
