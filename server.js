@@ -57,6 +57,7 @@ let nextId = 1;
 const angdiff = (a, b) => Math.atan2(Math.sin(b - a), Math.cos(b - a));
 const NAMES = 'jerry linda harold doris walter betty gerald edna arthur margaret frank dorothy albert helen eugene gladys norman shirley clarence mildred howard ethel leonard irene herbert thelma melvin bernice stanley marjorie milton florence harvey hazel vernon loretta lloyd wilma chester lucille sheldon agnes bernard edith cecil beatrice ralph myrtle earl phyllis wendell geraldine floyd maxine virgil rosalie otis opal burt gertrude nelson mabel russell pauline clifford ida elmer viola herman ruth lester elsie murray dolores wallace nora percy estelle gordon vera june dale joan lyle marian sid carl nancy'.split(' '); // curated, all clean
 const RESERVED = ['otis', 'nancy', 'jerry', 'wanda', 'lucille'];   // fixed names for skilled bots (see PLAN Task 2) — the generator must never output these
+const SKILLED = { otis: 0.85, nancy: 0.75, jerry: 0.8, wanda: 0.9, lucille: 1.0 };   // skilled bots: name -> skill score (lucille best)
 // "typed-in by a real old person" bot-name generator built on the NAMES bases
 function botName(room) {
   const used = new Set([...room.players.values()].map(p => p.name));
@@ -132,6 +133,9 @@ function makeRoom() {
   }
   const room = { players: new Map(), bumpers, hazards, ev: [] };
   rooms.push(room);
+  // seed the five skilled bots FIRST: balanceBots removes last-added bots when shrinking,
+  // so inserting them first makes the skilled ones the last to go
+  for (const name of Object.keys(SKILLED)) spawn(room, addPlayer(room, { bot: true, skilled: true, sk: SKILLED[name], name }));
   return room;
 }
 
@@ -148,7 +152,8 @@ function spawn(room, p) {
 
 function addPlayer(room, props) {
   const p = Object.assign({ id: nextId++, name: 'Player', bot: false, ws: null, alive: false,
-    x: 0, y: 0, a: 0, s: BASE, t: 0, want: null, kills: 0, lastB: -1, lastBrake: 0, respawnAt: 0, ai: { next: 0, b: null, until: 0, side: 1 } }, props);
+    x: 0, y: 0, a: 0, s: BASE, t: 0, want: null, kills: 0, lastB: -1, lastBrake: 0, respawnAt: 0,
+    ai: { next: 0, b: null, until: 0, side: 1, tgt: null, chaseSince: 0, cruiseUntil: 0, dropUntil: 0 } }, props);
   room.players.set(p.id, p);
   return p;
 }
@@ -169,6 +174,7 @@ function kill(room, victim, killer, hz) {
   if (!victim.alive) return;
   victim.alive = false;
   if (killer) killer.kills++;
+  if (killer && killer.skilled) { killer.ai.cruiseUntil = Date.now() + 4000; killer.ai.tgt = null; }   // skilled bots cruise ~4s after a kill
   if (!victim.bot) {
     stats.deaths++;
     logEv('death', { name: victim.name, survived: Math.floor(victim.t), kills: victim.kills, by: killer ? (killer.bot ? 'bot' : 'player') : 'hazard' });
@@ -206,22 +212,81 @@ function botThink(room, p) {
       } else if (p.s > best.s * 1.35 && Math.random() < 0.35) want = ang + (Math.random() - 0.5) * 0.8; // sometimes chase a much slower ball
     }
   }
-  if (want === null) {                         // otherwise go bounce off bumpers to build speed
-    let b = p.ai.b;
-    if (!b || now > p.ai.until || Math.hypot(b.x - p.x, b.y - p.y) < b.r + R + 40) {
-      let bestScore = Infinity;
-      for (const c of room.bumpers) {
-        if (c === p.ai.b) continue;
-        const sc = Math.hypot(c.x - p.x, c.y - p.y) + 500 * Math.abs(angdiff(p.a, Math.atan2(c.y - p.y, c.x - p.x))) + Math.random() * 300;
-        if (sc < bestScore) { bestScore = sc; b = c; }
-      }
-      p.ai.b = b; p.ai.until = now + 3000; p.ai.side = Math.random() < 0.5 ? -1 : 1;
+  if (want === null) want = grazeWant(room, p, now, 0.6);   // otherwise go bounce off bumpers to build speed
+  p.want = want;
+}
+
+// pick a bumper and the angle to graze it; aim = how far off the bounce line (smaller = tighter)
+function grazeWant(room, p, now, aim) {
+  let b = p.ai.b;
+  if (!b || now > p.ai.until || Math.hypot(b.x - p.x, b.y - p.y) < b.r + R + 40) {
+    let bestScore = Infinity;
+    for (const c of room.bumpers) {
+      if (c === p.ai.b) continue;
+      const sc = Math.hypot(c.x - p.x, c.y - p.y) + 500 * Math.abs(angdiff(p.a, Math.atan2(c.y - p.y, c.x - p.x))) + Math.random() * 300;
+      if (sc < bestScore) { bestScore = sc; b = c; }
     }
-    if (b) {
-      const dist = Math.max(b.r, Math.hypot(b.x - p.x, b.y - p.y));
-      want = Math.atan2(b.y - p.y, b.x - p.x) + Math.asin(Math.min(1, b.r * 0.6 / dist)) * p.ai.side; // graze it
+    p.ai.b = b; p.ai.until = now + 3000; p.ai.side = Math.random() < 0.5 ? -1 : 1;
+  }
+  if (!b) return null;
+  const dist = Math.max(b.r, Math.hypot(b.x - p.x, b.y - p.y));
+  return Math.atan2(b.y - p.y, b.x - p.x) + Math.asin(Math.min(1, b.r * aim / dist)) * p.ai.side;
+}
+
+// skilled bots: same physics, same starting speed, only better decisions
+function skilledThink(room, p) {
+  const now = Date.now();
+  if (now < p.ai.next) return;
+  p.ai.next = now + (140 + Math.random() * 180) * (1.15 - 0.3 * p.sk);   // reacts faster than normal bots; lucille quickest, still human-ish
+  let want = null;
+
+  // hazards first: bigger lookahead than normal bots, brake more reliably when dodging
+  const look = Math.max(380, p.s * 0.9);
+  const lx = p.x + Math.cos(p.a) * look, ly = p.y + Math.sin(p.a) * look;
+  const hzd = room.hazards.find(z => Math.hypot(z.x - lx, z.y - ly) < HAZ_R + 130 || Math.hypot(z.x - p.x, z.y - p.y) < HAZ_R + 140);
+  if (hzd) {
+    want = Math.atan2(p.y - hzd.y, p.x - hzd.x);
+    if (Math.abs(angdiff(p.a, want)) > 1.1) p.s = Math.max(MINS, p.s * 0.9);
+  }
+
+  // fairness: never hunt very fresh spawns; if one appears right next to us, back off
+  if (want === null) for (const o of room.players.values()) {
+    if (o === p || !o.alive || o.t >= 3) continue;
+    if (Math.hypot(o.x - p.x, o.y - p.y) < 350) { want = Math.atan2(p.y - o.y, p.x - o.x); p.ai.tgt = null; break; }
+  }
+
+  // chase with prediction — unless cruising after a kill or cooling down from a broken-off chase
+  if (want === null && now >= p.ai.cruiseUntil && now >= p.ai.dropUntil) {
+    let tgt = room.players.get(p.ai.tgt);
+    if (tgt && (!tgt.alive || tgt.t < 3)) tgt = null;                    // target died or respawned fresh
+    if (!tgt) {                                                         // acquire nearest eligible target, any tier
+      let bd = 700;
+      for (const o of room.players.values()) {
+        if (o === p || !o.alive || o.t < 3) continue;
+        const d = Math.hypot(o.x - p.x, o.y - p.y);
+        if (d < bd) { bd = d; tgt = o; }
+      }
+      if (tgt) { p.ai.tgt = tgt.id; p.ai.chaseSince = now; }
+    }
+    if (tgt && now - p.ai.chaseSince > 5000) {                          // chased ~5s without a kill: break it off
+      p.ai.tgt = null; p.ai.dropUntil = now + 2500; tgt = null;
+    }
+    if (tgt) {
+      const d = Math.hypot(tgt.x - p.x, tgt.y - p.y);
+      if (tgt.s > p.s * 1.1 && d < 300 && Math.random() < 0.5) {         // clearly faster ball close by: flee
+        want = Math.atan2(tgt.y - p.y, tgt.x - p.x) + Math.PI;
+        p.ai.tgt = null;
+      } else if (p.s > tgt.s * (1.2 - 0.1 * p.sk)) {                     // enough speed margin: aim at the intercept point
+        const lead = p.sk * Math.min(0.8, d / 900);                      // prediction strength scales with skill, capped so it's imperfect
+        const tt = Math.min(d / Math.max(60, p.s), 1.2) * lead;          // seconds ahead we aim
+        const ang = Math.atan2(tgt.y + Math.sin(tgt.a) * tgt.s * tt - p.y, tgt.x + Math.cos(tgt.a) * tgt.s * tt - p.x);
+        want = ang;
+        if (Math.abs(angdiff(p.a, ang)) > 1.2) p.s = Math.max(MINS, p.s * 0.88);   // brake a little before sharp turns
+      }
     }
   }
+
+  if (want === null) want = grazeWant(room, p, now, 0.6 - 0.25 * p.sk);   // graze bumpers for speed; tighter aim with skill
   p.want = want;
 }
 
@@ -230,7 +295,7 @@ function step(room) {
   let maxS = 0;
   for (const p of room.players.values()) {
     if (!p.alive) { if (p.bot && now > p.respawnAt) spawn(room, p); continue; }
-    if (p.bot) botThink(room, p);
+    if (p.bot) { if (p.skilled) skilledThink(room, p); else botThink(room, p); }
     maxS = Math.max(maxS, p.s);
   }
   const n = Math.min(10, Math.max(1, Math.ceil(maxS * DT / 14))); // substeps so fast balls can't tunnel

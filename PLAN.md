@@ -14,7 +14,7 @@ Replace the plain `pickName` behavior for REGULAR bots with a "typed-in by a rea
 - Result must pass the existing `isBad` filter and the 14-char limit; unique within the room.
 - The 5 fixed-name bots (otis, nancy, jerry, wanda, lucille) keep their exact names as typed (lowercase), so they blend in.
 
-Done: running the server and reading snapshots shows a realistic mix (not all lowercase), no duplicates in a room, no filtered words.
+- [x] Done: running the server and reading snapshots shows a realistic mix (not all lowercase), no duplicates in a room, no filtered words.
 
 ## Task 2 — Five skilled named bots, roster logic (server.js)
 - New bot tier "skilled" for exactly: otis, nancy, jerry, wanda, lucille (lucille best, others slightly below her).
