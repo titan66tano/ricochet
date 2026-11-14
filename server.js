@@ -53,6 +53,48 @@ async function doFlush() {
     lastSnap = now;
   } catch (e) { console.log('stats save failed (will retry):', e.message); }   // events stay queued until it works
 }
+
+// ---------- all-time leaderboard (top 10 single rounds by kills, top 10 by time) ----------
+// kept in memory and saved to leaderboard.json in the same GitHub data repo, so it survives Render restarts
+const LB_N = 10;
+let lb = { kills: [], time: [] }, lbDirty = false, lbSha = null, lbLoaded = !(GH_TOKEN && GH_REPO);
+const cmpKills = (a, b) => b.kills - a.kills || b.survived - a.survived;
+const cmpTime = (a, b) => b.survived - a.survived || b.kills - a.kills;
+function lbIns(list, e, cmp) {
+  if (list.some(x => x.t === e.t && x.name === e.name && x.kills === e.kills && x.survived === e.survived)) return false;   // already there
+  if (list.length >= LB_N && cmp(e, list[list.length - 1]) >= 0) return false;
+  list.push(e); list.sort(cmp); list.length = Math.min(list.length, LB_N); return true;
+}
+function lbAdd(name, survived, kills) {   // call once per finished round of a real player
+  const e = { name, survived, kills, t: Date.now() };
+  const a = kills > 0 && lbIns(lb.kills, e, cmpKills), b = survived > 0 && lbIns(lb.time, e, cmpTime);
+  if (a || b) lbDirty = true;
+}
+const lbHdr = () => ({ Authorization: 'Bearer ' + GH_TOKEN, Accept: 'application/vnd.github+json', 'User-Agent': 'ricochet-stats', 'X-GitHub-Api-Version': '2022-11-28' });
+async function lbLoad() {
+  if (lbLoaded || !GH_TOKEN || !GH_REPO || typeof fetch !== 'function') return;
+  try {
+    const g = await fetch(`${GH_API}/repos/${GH_REPO}/contents/leaderboard.json`, { headers: lbHdr() });
+    if (g.status === 200) {
+      const j = await g.json(); lbSha = j.sha;
+      const d = JSON.parse(Buffer.from(j.content, 'base64').toString('utf8'));
+      for (const e of d.kills || []) lbIns(lb.kills, e, cmpKills);
+      for (const e of d.time || []) lbIns(lb.time, e, cmpTime);
+    } else if (g.status !== 404) throw new Error('GET ' + g.status);
+    lbLoaded = true;
+  } catch (e) { console.log('leaderboard load failed (will retry):', e.message); setTimeout(lbLoad, 30000); }
+}
+async function lbSave() {
+  if (!lbDirty || !lbLoaded || !GH_TOKEN || !GH_REPO || typeof fetch !== 'function') return;
+  lbDirty = false;
+  try {
+    const body = { message: 'leaderboard ' + new Date().toISOString(), content: Buffer.from(JSON.stringify(lb, null, 1)).toString('base64') };
+    if (lbSha) body.sha = lbSha;
+    const p = await fetch(`${GH_API}/repos/${GH_REPO}/contents/leaderboard.json`, { method: 'PUT', headers: { ...lbHdr(), 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!p.ok) { if (p.status === 409 || p.status === 422) { lbLoaded = false; lbLoad(); } throw new Error('PUT ' + p.status); }
+    lbSha = (await p.json()).content.sha;
+  } catch (e) { lbDirty = true; console.log('leaderboard save failed (will retry):', e.message); }
+}
 let nextId = 1;
 
 const angdiff = (a, b) => Math.atan2(Math.sin(b - a), Math.cos(b - a));
@@ -163,6 +205,7 @@ function spawn(room, p) {
     if (clear || i === 39) { p.x = x; p.y = y; break; }
   }
   p.a = Math.random() * Math.PI * 2; p.s = p.bot ? BOT_BASE : BASE; p.t = 0; p.alive = true; p.want = null; p.kills = 0; p.lastB = -1;
+  p.humanKills = 0; p.botKills = 0; p.bounces = 0; p.brakes = 0; p.maxSpeed = p.s;   // per-life stats for the report
 }
 
 function addPlayer(room, props) {
@@ -180,7 +223,7 @@ function reflect(room, p, nx, ny, gain = true) {
   const rx = vx - 2 * dot * nx, ry = vy - 2 * dot * ny;
   p.a = Math.atan2(ry, rx);
   if (gain) { // only bumpers and balls add speed and sparks; walls just redirect
-    p.s += BOUNCE_GAIN;
+    p.s += BOUNCE_GAIN; p.bounces++;
     room.ev.push([0, Math.round(p.x), Math.round(p.y), p.id]);
   } else room.ev.push([2, Math.round(p.x), Math.round(p.y), p.id]); // wall: sound only
 }
@@ -188,11 +231,14 @@ function reflect(room, p, nx, ny, gain = true) {
 function kill(room, victim, killer, hz) {
   if (!victim.alive) return;
   victim.alive = false;
-  if (killer) killer.kills++;
+  if (killer) { killer.kills++; if (victim.bot) killer.botKills++; else killer.humanKills++; }
   if (killer && killer.skilled) { killer.ai.cruiseUntil = Date.now() + 3000 + Math.random() * 1500; killer.ai.tgt = null; }   // skilled bots cruise ~4s after a kill
-  if (!victim.bot) {
-    stats.deaths++;
-    logEv('death', { name: victim.name, survived: Math.floor(victim.t), kills: victim.kills, by: killer ? (killer.bot ? 'bot' : 'player') : 'hazard' });
+  const killerType = !killer ? 'hazard' : !killer.bot ? 'player' : killer.skilled ? 'named bot' : 'filler bot';
+  if (!victim.bot) { stats.deaths++; lbAdd(victim.name, Math.floor(victim.t), victim.kills); }
+  if (!victim.bot || victim.skilled) {   // real players and the five named bots are logged (random filler bots are not)
+    logEv('death', { name: victim.name, bot: victim.bot, survived: Math.floor(victim.t), kills: victim.kills,
+      humanKills: victim.humanKills, botKills: victim.botKills, maxSpeed: Math.round(victim.maxSpeed), bounces: victim.bounces, brakes: victim.brakes,
+      killer: killer ? killer.name : null, killerType, by: killer ? (killer.bot ? 'bot' : 'player') : 'hazard' });
   }
   room.ev.push([1, Math.round(victim.x), Math.round(victim.y), victim.id, killer ? killer.id : 0]);
   if (victim.ws && victim.ws.readyState === 1)
@@ -211,7 +257,7 @@ function botThink(room, p) {
   const hzd = Math.random() < 0.8 ? room.hazards.find(z => Math.hypot(z.x - lx, z.y - ly) < HAZ_R + 100 || Math.hypot(z.x - p.x, z.y - p.y) < HAZ_R + 120) : null;
   if (hzd) {                                   // dodge yellow hazards
     want = Math.atan2(p.y - hzd.y, p.x - hzd.x);
-    if (Math.abs(angdiff(p.a, want)) > 1.3 && Math.random() < 0.4) p.s = Math.max(MINS, p.s * BRAKE);
+    if (Math.abs(angdiff(p.a, want)) > 1.3 && Math.random() < 0.4) { p.s = Math.max(MINS, p.s * BRAKE); p.brakes++; }
   } else {
     let best = null, bd = 320;
     for (const o of room.players.values()) {
@@ -223,7 +269,7 @@ function botThink(room, p) {
       const ang = Math.atan2(best.y - p.y, best.x - p.x);
       if (best.s > p.s * 1.1 && bd < 300 && Math.random() < 0.6) {      // flee a faster ball
         want = ang + Math.PI;
-        if (Math.random() < 0.15) p.s = Math.max(MINS, p.s * BRAKE);
+        if (Math.random() < 0.15) { p.s = Math.max(MINS, p.s * BRAKE); p.brakes++; }
       } else if (p.s > best.s * 1.35 && Math.random() < 0.35) want = ang + (Math.random() - 0.5) * 0.8; // sometimes chase a much slower ball
     }
   }
@@ -294,7 +340,7 @@ function skilledThink(room, p) {
   if (hz) {
     const toH = Math.atan2(hz.y - p.y, hz.x - p.x);
     want = hzClose ? toH + Math.PI : toH + (angdiff(p.a, toH) >= 0 ? -1 : 1) * (Math.PI / 2 + 0.3);
-    if (hzClose && Math.abs(angdiff(p.a, want)) > 1.6) p.s = Math.max(MINS, p.s * 0.9);   // only a small brake, and only in a real emergency
+    if (hzClose && Math.abs(angdiff(p.a, want)) > 1.6) { p.s = Math.max(MINS, p.s * 0.9); p.brakes++; }   // only a small brake, and only in a real emergency
   }
 
   // 2) threats: any clearly faster ball heading my way (human, normal bot or another skilled bot) makes me run away
@@ -355,7 +401,7 @@ function skilledThink(room, p) {
       const ang = Math.atan2(ry + vy * tt, rx + vx * tt);
       want = ang;
       const d = Math.hypot(rx, ry);
-      if (Math.abs(angdiff(p.a, ang)) > 1.5 && p.s > 420 && d > 250 && now - (ai.lb || 0) > 900) { p.s *= 0.94; ai.lb = now; }   // tiny brake before a sharp turn, not a standstill
+      if (Math.abs(angdiff(p.a, ang)) > 1.5 && p.s > 420 && d > 250 && now - (ai.lb || 0) > 900) { p.s *= 0.94; ai.lb = now; p.brakes++; }   // tiny brake before a sharp turn, not a standstill
     }
   }
 
@@ -391,6 +437,7 @@ function sub(room, dt) {
       p.a += Math.max(-rate, Math.min(rate, d));
     }
     p.x += Math.cos(p.a) * p.s * dt; p.y += Math.sin(p.a) * p.s * dt;
+    if (p.s > p.maxSpeed) p.maxSpeed = p.s;
     if (p.x < R) { p.x = R; reflect(room, p, 1, 0, false); }
     if (p.x > SIZE - R) { p.x = SIZE - R; reflect(room, p, -1, 0, false); }
     if (p.y < R) { p.y = R; reflect(room, p, 0, 1, false); }
@@ -510,6 +557,10 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify({ now: Date.now(), startedAt, seq: logSeq, online: rooms.reduce((n, r) => n + humans(r), 0),
       rooms: rooms.length, totals: stats, events: log.filter(e => e.n > since) }));
   }
+  if (url === '/leaderboard') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify(lb));
+  }
   if (url === '/health') {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     return res.end('ok');
@@ -567,7 +618,7 @@ wss.on('connection', ws => {
     } else if (me && me.alive) {
       if (m.k === 'i') { const x = Math.max(-1, Math.min(1, Number(m.x) || 0)), y = Math.max(-1, Math.min(1, Number(m.y) || 0)); me.want = (x || y) ? Math.atan2(y, x) : null; }
       else if (m.k === 'b' && now - me.lastBrake > 80) {
-        me.lastBrake = now; me.s = Math.max(MINS, me.s * BRAKE);
+        me.lastBrake = now; me.s = Math.max(MINS, me.s * BRAKE); me.brakes++;
       }
     }
   });
@@ -575,7 +626,13 @@ wss.on('connection', ws => {
   ws.on('close', () => {
     if (!room) return;
     stats.leaves++;
-    logEv('leave', { name: me.name, sessionSec: Math.floor((Date.now() - me.joinedAt) / 1000) });
+    const lv = { name: me.name, sessionSec: Math.floor((Date.now() - me.joinedAt) / 1000) };
+    if (me.alive) {   // quit in the middle of a round: save that round too
+      Object.assign(lv, { alive: true, survived: Math.floor(me.t), kills: me.kills, humanKills: me.humanKills, botKills: me.botKills,
+        maxSpeed: Math.round(me.maxSpeed), bounces: me.bounces, brakes: me.brakes });
+      lbAdd(me.name, Math.floor(me.t), me.kills);
+    }
+    logEv('leave', lv);
     room.players.delete(me.id);
     if (humans(room) === 0 && rooms.length > 1) rooms.splice(rooms.indexOf(room), 1);
     else balanceBots(room);
@@ -593,14 +650,16 @@ setInterval(() => {
 // when the host restarts us: close clients politely, save any unsaved stats, then exit
 process.on('SIGTERM', async () => {
   for (const c of wss.clients) c.close(1001, 'restart');
-  await Promise.race([(async () => { await inflight; await ghFlush(); })(), new Promise(r => setTimeout(r, 8000))]);
+  await Promise.race([(async () => { await inflight; await ghFlush(); await lbSave(); })(), new Promise(r => setTimeout(r, 8000))]);
   process.exit(0);
 });
 
 console.log('stats: saving to GitHub is ' + (GH_TOKEN && GH_REPO ? 'ON (' + GH_REPO + ')' : 'OFF (set GH_TOKEN and GH_REPO to turn it on)'));
 logEv('server_start', {});
 setInterval(ghFlush, GH_EVERY_MS);
-setTimeout(ghFlush, 15000);   // first save shortly after boot, so you can see it work
+setTimeout(ghFlush, 15000);
+setInterval(lbSave, 2 * 60000);   // leaderboard is tiny, save it every 2 minutes when it changed
+lbLoad();   // first save shortly after boot, so you can see it work
 
 makeRoom();
 server.listen(PORT, () => console.log(`Ricochet running at http://localhost:${PORT}`));

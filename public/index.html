@@ -30,6 +30,21 @@
   #ctl { position:fixed; left:14px; bottom:14px; z-index:5; display:flex; gap:8px; }
   #ctl button { background:rgba(255,255,255,.06); color:var(--dim); border:1px solid #26262c; border-radius:6px; padding:6px 10px; font-size:13px; cursor:pointer; font-family:inherit; }
   #ctl button:hover { color:var(--ink); }
+  #ctl2 { position:fixed; right:14px; bottom:14px; z-index:5; }
+  #ctl2 button { background:rgba(255,255,255,.06); color:var(--dim); border:1px solid #26262c; border-radius:6px; padding:6px 10px; font-size:13px; cursor:pointer; font-family:inherit; }
+  #ctl2 button:hover { color:var(--ink); }
+  #lbpanel { position:fixed; inset:0; z-index:10; display:none; align-items:center; justify-content:center; background:rgba(0,0,0,.6); }
+  #lbbox { background:#0c0c0e; border:1px solid #2c2c33; border-radius:10px; padding:18px; width:min(720px,96vw); box-sizing:border-box; display:flex; flex-direction:column; gap:10px; }
+  #lbbox h2 { margin:0 0 2px; font-size:18px; font-weight:normal; color:var(--dim); text-align:center; letter-spacing:.06em; }
+  #lbbody { display:grid; grid-template-columns:1fr 1fr; gap:18px; max-height:70vh; overflow-y:auto; touch-action:pan-y; }
+  #lbbody h3 { margin:0 0 6px; font-size:15px; font-weight:normal; color:var(--me); text-align:center; letter-spacing:.05em; }
+  .lr { display:flex; gap:8px; align-items:baseline; padding:5px 4px; border-bottom:1px solid #1c1c21; font-size:15px; }
+  .lr .rk { color:var(--dim); width:20px; text-align:right; flex:none; }
+  .lr .nm { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .lr .v { font-weight:bold; font-variant-numeric:tabular-nums; flex:none; }
+  .lr .sb { color:var(--dim); font-size:12px; flex:none; font-variant-numeric:tabular-nums; }
+  #lbbody .empty { grid-column:1 / -1; color:var(--dim); font-size:14px; text-align:center; padding:8px; }
+  #lbclose { background:rgba(255,255,255,.05); color:var(--dim); border:1px solid #26262c; border-radius:6px; padding:10px 12px; font-size:16px; cursor:pointer; text-align:center; font-family:inherit; }
   #mpanel { position:fixed; inset:0; z-index:10; display:none; align-items:center; justify-content:center; background:rgba(0,0,0,.6); }
   #mbox { background:#0c0c0e; border:1px solid #2c2c33; border-radius:10px; padding:18px; width:min(320px,86vw); box-sizing:border-box; display:flex; flex-direction:column; gap:10px; }
   #mbox h2 { margin:0 0 2px; font-size:18px; font-weight:normal; color:var(--dim); text-align:center; letter-spacing:.06em; }
@@ -53,7 +68,7 @@
   #kills { position:fixed; top:12px; left:14px; font-size:21px; line-height:1.5; pointer-events:none; text-shadow:0 0 6px #000; }
   #kills .me { color:var(--me); font-weight:bold; }
   #kills .sub { color:var(--dim); font-size:15px; }
-  #touch { position:fixed; bottom:34px; right:24px; display:none; }
+  #touch { position:fixed; bottom:64px; right:24px; display:none; }
   #touch button { width:90px; height:90px; border-radius:50%; border:1px solid #333; background:rgba(255,255,255,.08); color:#fff; font-size:15px; }
   @media (pointer:coarse) { #touch { display:flex; } #help .kb { display:none; } #help .tc { display:block; } }
   @media (prefers-reduced-motion:reduce) { * { transition:none !important; } }
@@ -66,6 +81,8 @@
 <div id="kills"></div>
 <div id="touch"><button id="tb" aria-label="Brake">BRAKE</button></div>
 <div id="ctl"><button id="snd">sound on</button><button id="musicBtn">music</button></div>
+<div id="ctl2"><button id="lbBtn">leaderboard</button></div>
+<div id="lbpanel"><div id="lbbox"><h2>ALL-TIME TOP 10 (SINGLE ROUNDS)</h2><div id="lbbody"></div><button id="lbclose">Close</button></div></div>
 <div id="mpanel"><div id="mbox"><h2>MUSIC</h2><div id="mlist"></div><button id="mclose">Close</button></div></div>
 <div id="toast"></div>
 <div id="menu">
@@ -99,7 +116,7 @@ const timerEl = document.getElementById('timer');
 
 let ws, meId = null, arena = { size: 3000, r: 18, bumpers: [], minS: 110 };
 let rings = [], dead = null, deadUntil = 0, hazNow = [];
-let players = new Map(), snaps = [], off = null, parts = [], shake = 0, playing = false, best = 0;
+let players = new Map(), snaps = [], off = null, parts = [], shake = 0, playing = false, best = 0, bestKills = 0;
 let camX = 1500, camY = 1500, zoom = 1, W, H, speedNow = 0;
 const DELAY = 100; // render slightly in the past so motion is smooth
 
@@ -124,11 +141,11 @@ function connect() {
     else if (m.k === 's') onSnap(m);
     else if (m.k === 'nm') { if (m.bad) toast("That name isn't allowed, so you're " + m.name + '.'); }
     else if (m.k === 'd') {
-      playing = false; best = Math.max(best, m.t); dead = m; deadUntil = performance.now() + 1900;
+      playing = false; best = Math.max(best, m.t); bestKills = Math.max(bestKills, m.kc); dead = m; deadUntil = performance.now() + 1900;
       setTimeout(() => { // after the ball has blown apart, show ONE screen: who got you, your stats, play again
         dead = null;
         titleEl.textContent = m.by === 'a hazard' ? 'Hit by a hazard' : 'Shattered by ' + m.by;
-        msg.innerHTML = `<div>Survived <b>${m.t}s</b></div><div><b>${m.kc}</b> kill${m.kc === 1 ? '' : 's'}</div><div>Your best: <b>${best}s</b></div>`;
+        msg.innerHTML = `<div>Survived <b>${m.t}s</b></div><div><b>${m.kc}</b> kill${m.kc === 1 ? '' : 's'}</div><div>Best time this session: <b>${best}s</b></div><div>Best kills this session: <b>${bestKills}</b></div>`;
         playBtn.textContent = 'Play again';
         menu.style.display = 'flex'; playBtn.focus();
       }, 1900);
@@ -270,6 +287,23 @@ function sfx(name, rate) {
 }
 function toggleMute() { muted = !muted; if (master) master.gain.value = muted ? 0 : 1; sndBtn.textContent = muted ? 'sound off' : 'sound on'; }
 sndBtn.onclick = () => { initAudio(); toggleMute(); sndBtn.blur(); };
+// ---- all-time leaderboard (data lives on the server) ----
+const lbPanel = document.getElementById('lbpanel'), lbBody = document.getElementById('lbbody');
+const fmtT = s => s >= 60 ? Math.floor(s / 60) + 'm ' + (s % 60) + 's' : s + 's';
+const lbRows = (list, val, sub) => list && list.length ? list.map((e, i) =>
+  `<div class="lr"><span class="rk">${i + 1}</span><span class="nm">${esc(e.name)}</span><span class="v">${val(e)}</span><span class="sb">${sub(e)}</span></div>`).join('') : '<div class="empty">no rounds yet</div>';
+async function openLB() {
+  lbPanel.style.display = 'flex'; lbBody.innerHTML = '<div class="empty">loading...</div>';
+  try {
+    const d = await (await fetch('leaderboard', { cache: 'no-store' })).json();
+    lbBody.innerHTML = `<div><h3>MOST KILLS</h3>${lbRows(d.kills, e => e.kills, e => fmtT(e.survived))}</div>` +
+      `<div><h3>LONGEST TIME</h3>${lbRows(d.time, e => fmtT(e.survived), e => e.kills + 'k')}</div>`;
+  } catch { lbBody.innerHTML = '<div class="empty">Could not load the leaderboard.</div>'; }
+}
+function closeLB() { lbPanel.style.display = 'none'; }
+document.getElementById('lbBtn').onclick = function () { openLB(); this.blur(); };
+document.getElementById('lbclose').onclick = closeLB;
+lbPanel.addEventListener('pointerdown', e => { if (e.target === lbPanel) closeLB(); });
 let toastT = 0;
 function toast(t) { const el = document.getElementById('toast'); el.textContent = t; el.style.display = 'block'; clearTimeout(toastT); toastT = setTimeout(() => el.style.display = 'none', 4000); }
 
@@ -284,6 +318,7 @@ function sendInput() {
 }
 addEventListener('keydown', e => {
   initAudio();
+  if (lbPanel.style.display === 'flex') { if (e.code === 'Escape') { closeLB(); return; } if (!playing) return; }
   if (mpanel.style.display === 'flex') { if (e.code === 'Escape') { closeMusic(); return; } if (!playing) return; } // mid-game the panel is just a dim overlay: controls keep working
   if (e.target === nameEl && !playing) { if (e.key === 'Enter') play(); return; }
   if (e.code === 'KeyM') { toggleMute(); return; }
@@ -379,8 +414,10 @@ function frame(now) {
     ctx.shadowBlur = 0;
     ctx.fillStyle = mine ? '#ffc4c9' : '#cfe0ff'; ctx.beginPath();
     ctx.arc(p.dx - 5, p.dy - 5, arena.r * 0.35, 0, 6.283); ctx.fill();
-    ctx.font = '16px "Trebuchet MS",sans-serif'; ctx.textAlign = 'center';
-    ctx.fillStyle = mine ? '#ff8b95' : '#7f90b8'; ctx.fillText(p.name, p.dx, p.dy - arena.r - 10);
+    if (!mine) {   // no name tag on your own ball
+      ctx.font = '21px "Trebuchet MS",sans-serif'; ctx.textAlign = 'center';
+      ctx.fillStyle = '#7f90b8'; ctx.fillText(p.name, p.dx, p.dy - arena.r - 12);
+    }
   }
   // mark what killed you
   if (dead) {
