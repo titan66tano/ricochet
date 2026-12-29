@@ -24,13 +24,19 @@ const stats = { joins: 0, deaths: 0, leaves: 0, peakOnline: 0 };
 const log = []; let logSeq = 0;                  // last 5000 events, each with a rising number n
 function logEv(type, data) { log.push(Object.assign({ n: ++logSeq, t: Date.now(), type }, data)); if (log.length > 5000) log.shift(); }
 
+// ---------- local saving (the Pi): set DATA_DIR and everything is saved there instead of GitHub ----------
+const DATA_DIR = process.env.DATA_DIR || '';
+const DAYS_DIR = path.join(DATA_DIR, 'data'), LB_FILE = path.join(DATA_DIR, 'leaderboard.json');
+if (DATA_DIR) fs.mkdirSync(DAYS_DIR, { recursive: true });
+
 // ---------- save stats to a private GitHub data repo (so they survive restarts and you never have to run anything) ----------
 const GH_TOKEN = process.env.GH_TOKEN || '', GH_REPO = process.env.GH_REPO || '';   // GH_REPO looks like  yourname/ricochet-data
 const GH_API = process.env.GH_API || 'https://api.github.com';
-const GH_EVERY_MS = (Number(process.env.GH_EVERY_MIN) || 10) * 60000;
+const GH_EVERY_MS = DATA_DIR ? 60000 : (Number(process.env.GH_EVERY_MIN) || 10) * 60000;
 let flushedSeq = 0, lastSnap = 0, inflight = null;
 function ghFlush() { if (!inflight) inflight = doFlush().finally(() => { inflight = null; }); return inflight; }
 async function doFlush() {
+  if (DATA_DIR) return localFlush();
   if (!GH_TOKEN || !GH_REPO || typeof fetch !== 'function') return;
   const now = Date.now(), fresh = log.filter(e => e.n > flushedSeq);
   if (!fresh.length && now - lastSnap < 3600000) return;       // nothing new: only write a snapshot once an hour
@@ -54,10 +60,57 @@ async function doFlush() {
   } catch (e) { console.log('stats save failed (will retry):', e.message); }   // events stay queued until it works
 }
 
+function localFlush() {
+  const now = Date.now(), fresh = log.filter(e => e.n > flushedSeq), snap = now - lastSnap >= 3600000;
+  if (!fresh.length && !snap) return;
+  const lines = fresh.map(e => JSON.stringify(e));
+  if (snap) lines.push(JSON.stringify({ type: 'snap', t: now, startedAt, online: rooms.reduce((n, r) => n + humans(r), 0), rooms: rooms.length, ...stats }));
+  try {
+    // the leading newline keeps a line cut off by a power failure (or copied from GitHub) apart from new ones
+    fs.appendFileSync(path.join(DAYS_DIR, new Date(now).toISOString().slice(0, 10) + '.jsonl'), '\n' + lines.join('\n') + '\n');
+    if (fresh.length) flushedSeq = fresh[fresh.length - 1].n;
+    if (snap) lastSnap = now;
+  } catch (e) { console.log('stats save failed (will retry):', e.message); }
+}
+
+// ---------- the private stats page ----------
+const dayFiles = () => fs.readdirSync(DAYS_DIR).filter(f => f.endsWith('.jsonl')).sort();
+const esc = v => String(v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+async function statsPage(res, key) {
+  localFlush();
+  let joins = 0; const names = new Set(), bots = {}, recent = [];
+  const round = e => { recent.push(e); if (recent.length > 100) recent.shift(); };
+  for (const f of dayFiles()) {
+    const rl = require('readline').createInterface({ input: fs.createReadStream(path.join(DAYS_DIR, f)), crlfDelay: Infinity });
+    for await (const line of rl) {
+      let e; try { e = JSON.parse(line); } catch { continue; }
+      if (e.type === 'join') { joins++; names.add(e.name); }
+      else if (e.type === 'death' && !e.bot) round(e);
+      else if (e.type === 'leave' && e.alive) round(e);
+      else if (e.type === 'death') { const b = bots[e.name] || (bots[e.name] = { n: 0, time: 0, kills: 0 }); b.n++; b.time += e.survived; b.kills += e.kills; }
+    }
+  }
+  const table = (head, rows) => '<table><tr>' + head.map(h => '<th>' + h + '</th>').join('') + '</tr>' + rows.map(r => '<tr>' + r.map(c => '<td>' + esc(c) + '</td>').join('') + '</tr>').join('') + '</table>';
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>Ricochet stats</title><style>body{font-family:sans-serif;margin:20px}td,th{border:1px solid #ccc;padding:4px 10px;text-align:left}table{border-collapse:collapse}</style>' +
+    '<h2>Players</h2><p>Online now: ' + rooms.reduce((n, r) => n + humans(r), 0) + '<br>Total joins: ' + joins + '<br>Different names: ' + names.size + '</p>' +
+    '<p><a href="stats/download?key=' + encodeURIComponent(key) + '">Download all raw data</a></p>' +
+    '<h2>Last 100 player rounds</h2>' + table(['When (Central)', 'Name', 'Seconds', 'Kills', 'Ended by'],
+      recent.reverse().map(e => [new Date(e.t).toLocaleString('en-US', { timeZone: 'America/Chicago' }), e.name, e.survived, e.kills, e.type === 'leave' ? 'left the game' : e.killer || 'hazard'])) +
+    '<h2>Named bots</h2>' + table(['Bot', 'Rounds', 'Average seconds', 'Average kills'],
+      Object.entries(bots).map(([n, b]) => [n, b.n, Math.round(b.time / b.n), (b.kills / b.n).toFixed(1)])));
+}
+function statsDownload(res) {
+  localFlush();
+  res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Content-Disposition': 'attachment; filename="ricochet-stats.jsonl"', 'Cache-Control': 'no-store' });
+  for (const f of dayFiles()) res.write(fs.readFileSync(path.join(DAYS_DIR, f)));
+  res.end();
+}
+
 // ---------- all-time leaderboard (top 10 single rounds by kills, top 10 by time) ----------
 // kept in memory and saved to leaderboard.json in the same GitHub data repo, so it survives Render restarts
 const LB_N = 10;
-let lb = { kills: [], time: [] }, lbDirty = false, lbSha = null, lbLoaded = !(GH_TOKEN && GH_REPO);
+let lb = { kills: [], time: [] }, lbDirty = false, lbSha = null, lbLoaded = !DATA_DIR && !(GH_TOKEN && GH_REPO);
 const cmpKills = (a, b) => b.kills - a.kills || b.survived - a.survived;
 const cmpTime = (a, b) => b.survived - a.survived || b.kills - a.kills;
 function lbIns(list, e, cmp) {
@@ -72,6 +125,18 @@ function lbAdd(name, survived, kills) {   // call once per finished round of a r
 }
 const lbHdr = () => ({ Authorization: 'Bearer ' + GH_TOKEN, Accept: 'application/vnd.github+json', 'User-Agent': 'ricochet-stats', 'X-GitHub-Api-Version': '2022-11-28' });
 async function lbLoad() {
+  if (DATA_DIR) {
+    try {
+      const d = JSON.parse(fs.readFileSync(LB_FILE, 'utf8'));
+      for (const e of d.kills || []) lbIns(lb.kills, e, cmpKills);
+      for (const e of d.time || []) lbIns(lb.time, e, cmpTime);
+      lbLoaded = true;
+    } catch (e) {
+      if (e.code === 'ENOENT') lbLoaded = true;   // no file yet
+      else { console.log('leaderboard load failed (will retry):', e.message); setTimeout(lbLoad, 30000); }
+    }
+    return;
+  }
   if (lbLoaded || !GH_TOKEN || !GH_REPO || typeof fetch !== 'function') return;
   try {
     const g = await fetch(`${GH_API}/repos/${GH_REPO}/contents/leaderboard.json`, { headers: lbHdr() });
@@ -85,6 +150,15 @@ async function lbLoad() {
   } catch (e) { console.log('leaderboard load failed (will retry):', e.message); setTimeout(lbLoad, 30000); }
 }
 async function lbSave() {
+  if (DATA_DIR) {
+    if (!lbDirty || !lbLoaded) return;
+    try {   // write a temp file then rename, so a power cut can't leave half a leaderboard
+      fs.writeFileSync(LB_FILE + '.tmp', JSON.stringify(lb, null, 1));
+      fs.renameSync(LB_FILE + '.tmp', LB_FILE);
+      lbDirty = false;
+    } catch (e) { console.log('leaderboard save failed (will retry):', e.message); }
+    return;
+  }
   if (!lbDirty || !lbLoaded || !GH_TOKEN || !GH_REPO || typeof fetch !== 'function') return;
   lbDirty = false;
   try {
@@ -549,6 +623,12 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
     return fs.createReadStream(path.join(PUB, 'index.html')).pipe(res);
   }
+  if (DATA_DIR && (url === '/stats' || url === '/stats/download')) {
+    const key = new URL(req.url, 'http://x').searchParams.get('key');
+    if (!STATS_KEY || key !== STATS_KEY) { res.writeHead(404); return res.end('Not found'); }
+    if (url === '/stats/download') return statsDownload(res);
+    return statsPage(res, key).catch(e => { console.log('stats page failed:', e.message); res.end(); });
+  }
   if (url === '/stats') {
     const q = new URL(req.url, 'http://x').searchParams;
     if (!STATS_KEY || q.get('key') !== STATS_KEY) { res.writeHead(404); return res.end('Not found'); }
@@ -654,7 +734,7 @@ process.on('SIGTERM', async () => {
   process.exit(0);
 });
 
-console.log('stats: saving to GitHub is ' + (GH_TOKEN && GH_REPO ? 'ON (' + GH_REPO + ')' : 'OFF (set GH_TOKEN and GH_REPO to turn it on)'));
+console.log(DATA_DIR ? 'stats: saving on this computer in ' + DATA_DIR : 'stats: saving to GitHub is ' + (GH_TOKEN && GH_REPO ? 'ON (' + GH_REPO + ')' : 'OFF (set GH_TOKEN and GH_REPO to turn it on)'));
 logEv('server_start', {});
 setInterval(ghFlush, GH_EVERY_MS);
 setTimeout(ghFlush, 15000);
